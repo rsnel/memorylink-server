@@ -74,6 +74,28 @@ The example config enables HSTS, a 75-second proxy timeout for the frame's
 contains an optional HTTP Basic auth block; if enabled, use
 `https://user:password@frame.example.com` as the app's server URL.
 
+### One account per frame
+
+With Basic auth on, the server reads the (already checked) username from the
+request. Set `MEMORYLINK_ADMIN_USERS=admin` in `/etc/memorylink.env` and
+restart; then:
+
+- `admin` (and any other listed name) has full access to the web app.
+- Every other username is a frame account. It can only fetch the frame's
+  state, photos and updates and report back, and only for the frame that
+  first logs in with it. The web app, settings, uploads and other frames are
+  refused (HTTP 403).
+
+Add a frame account with `htpasswd /etc/memorylink.htpasswd oma` and enter
+`https://oma:password@frame.example.com` in the app on that tablet. Settings ›
+This frame shows which login a frame uses. If a tablet is reinstalled (it
+gets a new frame id), press **Unlink account** there so the account can link
+to the new frame. To lock out a lost tablet, `htpasswd -D
+/etc/memorylink.htpasswd oma`.
+
+Frames that still log in with an admin account keep working; switch them over
+one at a time.
+
 Only ports 80/443 need to be reachable from outside. Uvicorn stays bound to
 `127.0.0.1:8000`.
 
@@ -99,8 +121,8 @@ re-execs the uvicorn process and reads the new code.
 
 - Run uvicorn as the unprivileged `memorylink` user; it needs no capabilities to
   bind port 8000.
-- The web UI is unauthenticated. Restrict access with Apache Basic auth, a VPN
-  or firewall rules.
+- The web UI has no login of its own. Restrict access with Apache Basic auth
+  (ideally with one account per frame, see above), a VPN or firewall rules.
 - The GitHub token is stored server-side in `data/github_token` (mode 600);
   `.gitignore` excludes the data directory, so it never enters git.
 - The unit uses `ProtectSystem=strict`, `ProtectHome`, `NoNewPrivileges` and an

@@ -15,6 +15,7 @@ The Android app is configured with the public HTTPS URL only, so put a
 reverse proxy (Caddy / nginx) in front of this service in production.
 """
 
+import base64
 import hashlib
 import io
 import json
@@ -66,13 +67,19 @@ FRAME_W, FRAME_H = 1080, 1920
 MAX_APK_BYTES = 200 * 1024 * 1024
 MAX_GITHUB_DOWNLOAD_BYTES = MAX_APK_BYTES + 20 * 1024 * 1024
 GITHUB_REPO = os.getenv("MEMORYLINK_GITHUB_REPO", "rsnel/memorylink-app")
+# Basic auth usernames (checked by the reverse proxy) with full access. Any
+# other username is a frame account: it may only do what a frame does, as one
+# frame. Unset: everyone has full access, as before.
+ADMIN_USERS = {
+    u for u in re.split(r"[\s,]+", os.getenv("MEMORYLINK_ADMIN_USERS", "")) if u
+}
 # The frame polls every ~6 s; allow a few missed polls before calling it offline.
 ONLINE_TIMEOUT_SECONDS = 20
 MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 21
+SERVER_VERSION = 22
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -96,6 +103,145 @@ TRANSITIONS = [
 ]
 
 app = FastAPI(title="MemoryLink Photoframe Server")
+
+
+# ---- accounts -------------------------------------------------------------
+
+# What a frame account may do: (method, path or path prefix ending in "/").
+FRAME_ROUTES = [
+    ("GET", "/api/health"),
+    ("GET", "/api/frame/current"),
+    ("GET", "/api/frame/wait"),
+    ("POST", "/api/frame/shown"),
+    ("POST", "/api/frame/heartbeat"),
+    ("GET", "/api/update"),
+    ("POST", "/api/frame/update-result"),
+    ("POST", "/api/bluetooth"),
+    ("GET", "/images/"),
+    ("GET", "/update/"),
+    ("GET", "/update.apk"),
+]
+
+# Requests that are a frame speaking for itself (these carry frame_id).
+FRAME_SELF_PATHS = {
+    "/api/frame/current", "/api/frame/wait", "/api/frame/shown",
+    "/api/frame/heartbeat", "/api/update", "/api/frame/update-result",
+}
+
+
+def is_admin(user: str | None) -> bool:
+    """Full access: no admin list configured, no login, or a listed admin."""
+    return not ADMIN_USERS or not user or user in ADMIN_USERS
+
+
+def basic_auth_user(headers: list[tuple[bytes, bytes]]) -> str | None:
+    """Username from the Basic auth header the proxy has already checked."""
+    for key, value in headers:
+        if key.lower() != b"authorization":
+            continue
+        scheme, _, token = value.decode("latin-1").partition(" ")
+        if scheme.lower() != "basic":
+            return None
+        try:
+            decoded = base64.b64decode(token.strip(), validate=True).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return None
+        return decoded.partition(":")[0] or None
+    return None
+
+
+def frame_route_allowed(method: str, path: str) -> bool:
+    for allowed_method, allowed in FRAME_ROUTES:
+        if method != allowed_method and not (method == "HEAD" and allowed_method == "GET"):
+            continue
+        if path == allowed or (allowed.endswith("/") and path.startswith(allowed)):
+            return True
+    return False
+
+
+def query_frame_id(query_string: bytes) -> str:
+    from urllib.parse import parse_qs
+
+    values = parse_qs(query_string.decode("latin-1")).get("frame_id")
+    return values[0] if values and values[0] else FRAME_ID
+
+
+def check_frame_account(user: str, frame_id: str, admin: bool) -> str | None:
+    """Link frames to accounts; None if allowed, else the reason it isn't.
+
+    A frame account is linked to the first frame that uses it, and may only
+    speak for that frame. Admin logins used by a frame are only noted, so
+    the web UI can show them, and are replaced by a frame account later.
+    """
+    try:
+        frame_id = normalize_frame_id(frame_id)
+    except HTTPException:
+        return None  # the endpoint reports the bad id
+    with db_conn() as db:
+        if admin:
+            state = ensure_frame(db, frame_id)
+            if not state["account"]:
+                db.execute(
+                    "UPDATE frame_state SET account = ? WHERE id = ?", (user, state["id"])
+                )
+            return None
+        other = db.execute(
+            "SELECT id FROM frame_state WHERE account = ? AND id != ?",
+            (user, frame_id),
+        ).fetchone()
+        if other is not None:
+            return f"Account {user} belongs to another frame"
+        row = db.execute(
+            "SELECT account FROM frame_state WHERE id = ?", (frame_id,)
+        ).fetchone()
+        if row is not None and row["account"] and row["account"] != user \
+                and not is_admin(row["account"]):
+            return f"This frame uses another account ({row['account']})"
+        state = ensure_frame(db, frame_id)
+        if state["account"] != user:
+            db.execute(
+                "UPDATE frame_state SET account = ? WHERE id = ?", (user, state["id"])
+            )
+    return None
+
+
+class AccessControl:
+    """Limit frame accounts to the frame endpoints, each for its own frame."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        user = basic_auth_user(scope.get("headers", []))
+        admin = is_admin(user)
+        method = scope.get("method", "GET")
+        path = scope.get("path", "")
+        reason = None
+        if not admin and not frame_route_allowed(method, path):
+            reason = "This account is for a frame and has no access to the web app"
+        elif user and path in FRAME_SELF_PATHS:
+            from starlette.concurrency import run_in_threadpool
+
+            reason = await run_in_threadpool(
+                check_frame_account, user, query_frame_id(scope.get("query_string", b"")), admin
+            )
+        if reason is not None:
+            from starlette.responses import JSONResponse, PlainTextResponse
+
+            response = (
+                JSONResponse({"detail": reason}, status_code=403)
+                if path.startswith("/api/")
+                else PlainTextResponse(reason + ".\n", status_code=403)
+            )
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(AccessControl)
 
 
 def now() -> str:
@@ -278,6 +424,8 @@ def init_db() -> None:
             db.execute("ALTER TABLE frame_state ADD COLUMN update_error TEXT")
         if "update_result_at" not in cols:
             db.execute("ALTER TABLE frame_state ADD COLUMN update_result_at TEXT")
+        if "account" not in cols:
+            db.execute("ALTER TABLE frame_state ADD COLUMN account TEXT")
 
         # Give existing libraries a manual order: the order they were shown in
         # before reordering existed (newest first).
@@ -413,6 +561,9 @@ def frame_public(state: sqlite3.Row) -> dict:
         "screen": screen_dict(state),
         "orientation": orientation_lock(state),
         "asleep": frame_asleep(state),
+        "account": state["account"],
+        "account_admin": bool(state["account"]) and is_admin(state["account"]),
+        "accounts_enabled": bool(ADMIN_USERS),
     }
 
 
@@ -1871,6 +2022,17 @@ def api_set_frame_name(frame_id: str, req: FrameNameRequest):
             "UPDATE frame_state SET name = ? WHERE id = ?",
             (name or None, state["id"]),
         )
+        state = ensure_frame(db, state["id"])
+    return {"ok": True, "frame": frame_public(state)}
+
+
+@app.post("/api/frames/{frame_id}/unlink-account")
+def api_unlink_frame_account(frame_id: str):
+    """Forget which account a frame uses, so it (or a new one) can link again."""
+    fid = normalize_frame_id(frame_id)
+    with db_conn() as db:
+        state = ensure_frame(db, fid)
+        db.execute("UPDATE frame_state SET account = NULL WHERE id = ?", (state["id"],))
         state = ensure_frame(db, state["id"])
     return {"ok": True, "frame": frame_public(state)}
 

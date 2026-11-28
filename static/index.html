@@ -415,6 +415,11 @@
         <span class="spacer"></span>
         <button id="removeFrameBtn" class="small danger" type="button" disabled>Remove frame</button>
       </div>
+      <div class="row">
+        <span id="frameAccount" class="hint"></span>
+        <span class="spacer"></span>
+        <button id="unlinkAccountBtn" class="small" type="button" hidden>Unlink account</button>
+      </div>
     </div>
   </details>
 
@@ -842,6 +847,7 @@ async function loadFrames() {
       currentFrameId = null;
       $("#frameSelect").innerHTML = '<option value="">No frames yet</option>';
       $("#frameIdHint").textContent = "";
+      renderFrameAccount(null);
       updateRemoveFrameButton();
       if (hadSelection) await loadFrameState();
       else updateFrameStatus();
@@ -868,6 +874,7 @@ async function loadFrames() {
         (selectedFrame.short_id || selectedFrame.id);
       $("#frameIdHint").title = selectedFrame.id;
     }
+    renderFrameAccount(selectedFrame);
     updateRemoveFrameButton();
     if (changed && framesInitialized) await loadFrameState();
     framesInitialized = true;
@@ -892,9 +899,49 @@ async function switchFrame(id) {
       (selectedFrame.short_id || selectedFrame.id);
     $("#frameIdHint").title = selectedFrame.id;
   }
+  renderFrameAccount(selectedFrame);
   updateRemoveFrameButton();
   await loadFrameState();
 }
+
+// Which login the frame uses: its own account, or an admin login.
+function renderFrameAccount(f) {
+  const el = $("#frameAccount");
+  const btn = $("#unlinkAccountBtn");
+  if (!f || !f.account) {
+    el.textContent = f ? "Login: none seen yet" : "";
+    el.title = "";
+    btn.hidden = true;
+    return;
+  }
+  if (!f.accounts_enabled) {
+    el.textContent = "Login: " + f.account;
+    el.title = "Set MEMORYLINK_ADMIN_USERS on the server to give frames their own accounts";
+    btn.hidden = true;
+  } else if (f.account_admin) {
+    el.textContent = "Login: " + f.account + " (admin login)";
+    el.title = "Give this frame its own account with htpasswd and enter it in the app on the tablet";
+    btn.hidden = true;
+  } else {
+    el.textContent = "Account: " + f.account;
+    el.title = "This account can only be used by this frame";
+    btn.hidden = false;
+  }
+}
+
+$("#unlinkAccountBtn").addEventListener("click", async () => {
+  const f = frames.find((x) => x.id === currentFrameId);
+  if (!f || !f.account) return;
+  if (!confirm("Unlink account " + f.account + " from this frame? The next frame that logs in with it will be linked to it.")) return;
+  try {
+    const data = await api("/api/frames/" + encodeURIComponent(f.id) + "/unlink-account", { method: "POST" });
+    Object.assign(f, data.frame);
+    renderFrameAccount(f);
+    toast("Account unlinked", "ok");
+  } catch (e) {
+    toast("Could not unlink the account: " + e.message, "error");
+  }
+});
 
 async function saveFrameName() {
   if (!currentFrameId) return;
@@ -1027,6 +1074,7 @@ async function loadFrameState() {
     frameOnline = false;
     $("#frameName").value = "";
     $("#frameIdHint").textContent = "";
+    renderFrameAccount(null);
     $("#versionInfo").textContent = "";
     renderUpdateInfo(null);
     $("#recommendations").hidden = true;
