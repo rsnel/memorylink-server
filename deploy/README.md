@@ -121,6 +121,14 @@ sudo deploy/install.sh
 sudo systemctl restart memorylink
 ```
 
+On an upgrade the installer keeps the data directory, host and port of the
+installed service (from `/etc/systemd/system/memorylink.service`, and the
+data directory from `/etc/memorylink.env` if it is set there) and never
+touches `/etc/memorylink.env`. If the regenerated unit differs from the
+installed one, the old one is saved as `memorylink.service.bak`. For a fresh
+install you can pick them with e.g. `sudo PORT=8100 DATA_DIR=/srv/memorylink
+deploy/install.sh`; then remember to use the same port in the Apache config.
+
 Alternatively, with the web UI's **Restart server** button, you can replace the
 code first and then restart without shell access. Re-running the installer
 preserves `/var/lib/memorylink`.
