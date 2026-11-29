@@ -109,7 +109,7 @@
 </main>
 <div id="drop" hidden>Drop photos to upload</div>
 <div id="viewer" hidden>
-  <img id="viewerImg" alt="">
+  <img id="viewerImg" alt="" draggable="false">
   <button id="viewerPrev" type="button" aria-label="Previous">‹</button>
   <button id="viewerNext" type="button" aria-label="Next">›</button>
   <button id="viewerClose" type="button" aria-label="Close">✕</button>
@@ -148,6 +148,7 @@ function render() {
     el.loading = "lazy";
     el.src = img.thumb;
     el.alt = "";
+    el.draggable = false;
     tile.appendChild(el);
     if (img.mine && !onlyMine) {
       const badge = document.createElement("span");
@@ -232,15 +233,35 @@ $("#fileInput").addEventListener("change", (e) => {
   uploadFiles(files).finally(() => { e.target.value = ""; });
 });
 
+// Only files dragged in from outside the page are uploaded: dragging a
+// photo shown on this page (the browser turns it into a file) does nothing.
 let dragDepth = 0;
-window.addEventListener("dragenter", (e) => { e.preventDefault(); dragDepth++; $("#drop").hidden = false; });
-window.addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; $("#drop").hidden = true; } });
-window.addEventListener("dragover", (e) => e.preventDefault());
+let dragFromPage = false;
+document.addEventListener("dragstart", () => { dragFromPage = true; });
+document.addEventListener("dragend", () => { dragFromPage = false; });
+const isFileDrag = (e) =>
+  !dragFromPage && e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+window.addEventListener("dragenter", (e) => {
+  e.preventDefault();
+  if (!isFileDrag(e)) return;
+  dragDepth++;
+  $("#drop").hidden = false;
+});
+window.addEventListener("dragleave", (e) => {
+  if (!isFileDrag(e)) return;
+  if (--dragDepth <= 0) { dragDepth = 0; $("#drop").hidden = true; }
+});
+window.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = isFileDrag(e) ? "copy" : "none";
+});
 window.addEventListener("drop", (e) => {
   e.preventDefault();
+  const fromOutside = isFileDrag(e);
   dragDepth = 0;
+  dragFromPage = false;
   $("#drop").hidden = true;
-  uploadFiles(e.dataTransfer.files);
+  if (fromOutside) uploadFiles(e.dataTransfer.files);
 });
 
 // ---- viewing ----
