@@ -95,6 +95,7 @@
     <button id="showAll" type="button" class="on">All photos</button><button id="showMine" type="button">My uploads</button>
   </span>
   <label class="btn primary" for="fileInput">Upload photos</label>
+  <button id="logoutBtn" type="button" hidden>Log out</button>
   <input id="fileInput" type="file" accept="image/*" multiple hidden>
 </header>
 <div id="status"></div>
@@ -282,6 +283,38 @@ $("#viewer").addEventListener("touchend", (e) => {
     setStatus("Could not load the photos: " + e.message, "error");
   }
 })();
+
+// ---- logging out of HTTP Basic auth ----
+// Browsers keep a Basic auth login until they are closed. To log out, store
+// a dummy login ("logout") for this site in its place: the next page load
+// sends that, Apache refuses it and the browser asks again.
+function basicAuthLogout() {
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("GET", "/api/logout?t=" + Date.now(), true, "logout",
+      "logout-" + Math.random().toString(36).slice(2));
+    xhr.onloadend = () => resolve(xhr.status === 200);
+    xhr.send();
+  });
+}
+
+async function logOut() {
+  if (await basicAuthLogout()) {
+    // A page without scripts, so nothing keeps asking the server (which
+    // would make the browser show a login dialog straight away).
+    location.replace("/api/logout?page=1");
+  } else {
+    alert("The server did not accept the logout (see deploy/README.md). Close the browser to log out completely.");
+  }
+}
+
+(async () => {
+  try {
+    const me = await (await fetch("/api/me", { cache: "no-store" })).json();
+    if (me.user) $("#logoutBtn").hidden = false;
+  } catch (e) {}
+})();
+$("#logoutBtn").addEventListener("click", logOut);
 </script>
 </body>
 </html>

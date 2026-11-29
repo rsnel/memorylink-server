@@ -36,7 +36,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 from pydantic import BaseModel
@@ -80,6 +80,12 @@ ADMIN_USERS = {
 UPLOAD_USERS = {
     u for u in re.split(r"[\s,]+", os.getenv("MEMORYLINK_UPLOAD_USERS", "")) if u
 }
+# Must match AuthName in the Apache config, so that logging out replaces the
+# browser's stored login for that realm.
+AUTH_REALM = os.getenv("MEMORYLINK_AUTH_REALM", "MemoryLink")
+# The dummy login the logout button stores in the browser (not a real account).
+LOGOUT_USER = "logout"
+
 # The (proxy-checked) username of the request being handled.
 CURRENT_USER: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "current_user", default=None
@@ -90,7 +96,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 23
+SERVER_VERSION = 24
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -259,6 +265,16 @@ class AccessControl:
             await self.app(scope, receive, send)
             return
         user = basic_auth_user(scope.get("headers", []))
+        path = scope.get("path", "")
+        if path == "/api/logout":
+            # Open to everyone (Apache lets it through without a login check);
+            # the endpoint itself only ever answers 401 or a plain "ok".
+            token = CURRENT_USER.set(user)
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                CURRENT_USER.reset(token)
+            return
         role = user_role(user)
         admin = role == "admin"
         method = scope.get("method", "GET")
@@ -1075,9 +1091,50 @@ def api_restart_server():
 
 @app.get("/")
 def index():
-    if current_role() == "uploader":
-        return FileResponse(STATIC_DIR / "upload.html")
-    return FileResponse(STATIC_DIR / "index.html")
+    # Not cached: after logging out, the browser must ask the server (and so
+    # be asked for a login) instead of showing a stored copy.
+    page = "upload.html" if current_role() == "uploader" else "index.html"
+    return FileResponse(STATIC_DIR / page, headers={"Cache-Control": "no-store"})
+
+
+LOGGED_OUT_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MemoryLink - logged out</title>
+<style>
+body { margin: 0; background: #0f1115; color: #e7e9ee;
+       font: 16px/1.45 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+div { max-width: 30em; margin: 15vh auto; padding: 0 20px; text-align: center; }
+h1 { font-size: 22px; } p { color: #9aa1ad; }
+a { display: inline-block; background: #4f8cff; color: #fff; text-decoration: none;
+    font-weight: 600; border-radius: 8px; padding: 9px 16px; }
+</style></head>
+<body><div><h1>You are logged out</h1>
+<p>Close this tab, or log in again with the same or another account.</p>
+<p><a href="/">Log in again</a></p></div></body></html>
+"""
+
+
+@app.get("/api/logout")
+def api_logout(page: bool = False):
+    """Help the browser forget its Basic auth login.
+
+    The logout button asks for this URL with the dummy login "logout". The
+    first try (with the real login, or none) gets a 401 challenge; the
+    browser then retries with the dummy login, which gets 200, so the
+    browser stores the dummy login for the realm in place of the real one.
+    The next page load sends it, Apache refuses it and the browser asks for
+    a username and password again. Apache must not check the login for this
+    path (see deploy/apache2-memorylink.conf).
+    """
+    if CURRENT_USER.get() == LOGOUT_USER:
+        if page:
+            return HTMLResponse(LOGGED_OUT_PAGE, headers={"Cache-Control": "no-store"})
+        return {"ok": True}
+    return Response(
+        status_code=401,
+        headers={"WWW-Authenticate": f'Basic realm="{AUTH_REALM}"', "Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/me")

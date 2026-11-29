@@ -96,6 +96,24 @@ to the new frame. To lock out a lost tablet, `htpasswd -D
 Frames that still log in with an admin account keep working; switch them over
 one at a time.
 
+### Logging out
+
+With Basic auth on, the web app and the upload page show a **Log out**
+button. Browsers keep a Basic auth login until they are closed, so the button
+replaces it with a dummy login; the browser then asks for a username and
+password again (the same or another account). This needs Apache to let
+`/api/logout` through without checking the login; add this after the
+`<Location />` block:
+
+```apache
+<Location /api/logout>
+    Require all granted
+</Location>
+```
+
+`AuthName` must match `MEMORYLINK_AUTH_REALM` (default `MemoryLink`). Without
+the exception the button says the server did not accept the logout.
+
 ### Upload-only accounts
 
 Usernames listed in `MEMORYLINK_UPLOAD_USERS` (for example
