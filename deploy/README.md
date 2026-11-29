@@ -96,6 +96,18 @@ to the new frame. To lock out a lost tablet, `htpasswd -D
 Frames that still log in with an admin account keep working; switch them over
 one at a time.
 
+### Upload-only accounts
+
+Usernames listed in `MEMORYLINK_UPLOAD_USERS` (for example
+`MEMORYLINK_UPLOAD_USERS=tante, neef`, together with
+`MEMORYLINK_ADMIN_USERS`) see a simple page at the server URL instead of the
+web app: all photos, newest first, without tags, with their own uploads
+marked, and an **Upload photos** button (or drag and drop). Each photo they
+upload gets the tag `source:<username>` plus the configured upload tags; they
+can't choose tags, delete or change anything. Uploading a photo that is
+already there adds a new copy with that tag and leaves the existing one as it
+is. Create the account with `htpasswd` as above.
+
 Only ports 80/443 need to be reachable from outside. Uvicorn stays bound to
 `127.0.0.1:8000`.
 

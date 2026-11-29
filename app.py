@@ -16,6 +16,7 @@ reverse proxy (Caddy / nginx) in front of this service in production.
 """
 
 import base64
+import contextvars
 import hashlib
 import io
 import json
@@ -73,13 +74,23 @@ GITHUB_REPO = os.getenv("MEMORYLINK_GITHUB_REPO", "rsnel/memorylink-app")
 ADMIN_USERS = {
     u for u in re.split(r"[\s,]+", os.getenv("MEMORYLINK_ADMIN_USERS", "")) if u
 }
+# Usernames that may only look at the photos (without tags) and upload new
+# ones; their uploads are tagged source:<username>. Only used together with
+# MEMORYLINK_ADMIN_USERS.
+UPLOAD_USERS = {
+    u for u in re.split(r"[\s,]+", os.getenv("MEMORYLINK_UPLOAD_USERS", "")) if u
+}
+# The (proxy-checked) username of the request being handled.
+CURRENT_USER: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "current_user", default=None
+)
 # The frame polls every ~6 s; allow a few missed polls before calling it offline.
 ONLINE_TIMEOUT_SECONDS = 20
 MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 22
+SERVER_VERSION = 23
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -129,9 +140,39 @@ FRAME_SELF_PATHS = {
 }
 
 
+# What an upload-only account may do.
+UPLOADER_ROUTES = [
+    ("GET", "/"),
+    ("GET", "/api/health"),
+    ("GET", "/api/me"),
+    ("GET", "/api/images"),
+    ("POST", "/api/images"),
+    ("GET", "/images/"),
+    ("GET", "/thumbs/"),
+    ("GET", "/static/"),
+]
+
+
 def is_admin(user: str | None) -> bool:
     """Full access: no admin list configured, no login, or a listed admin."""
     return not ADMIN_USERS or not user or user in ADMIN_USERS
+
+
+def user_role(user: str | None) -> str:
+    """admin, uploader or frame."""
+    if is_admin(user):
+        return "admin"
+    if user in UPLOAD_USERS:
+        return "uploader"
+    return "frame"
+
+
+def current_role() -> str:
+    return user_role(CURRENT_USER.get())
+
+
+def source_tag(user: str) -> str:
+    return normalize_tag("source:" + user)
 
 
 def basic_auth_user(headers: list[tuple[bytes, bytes]]) -> str | None:
@@ -150,11 +191,13 @@ def basic_auth_user(headers: list[tuple[bytes, bytes]]) -> str | None:
     return None
 
 
-def frame_route_allowed(method: str, path: str) -> bool:
-    for allowed_method, allowed in FRAME_ROUTES:
+def route_allowed(routes, method: str, path: str) -> bool:
+    for allowed_method, allowed in routes:
         if method != allowed_method and not (method == "HEAD" and allowed_method == "GET"):
             continue
-        if path == allowed or (allowed.endswith("/") and path.startswith(allowed)):
+        if path == allowed or (
+            len(allowed) > 1 and allowed.endswith("/") and path.startswith(allowed)
+        ):
             return True
     return False
 
@@ -216,11 +259,15 @@ class AccessControl:
             await self.app(scope, receive, send)
             return
         user = basic_auth_user(scope.get("headers", []))
-        admin = is_admin(user)
+        role = user_role(user)
+        admin = role == "admin"
         method = scope.get("method", "GET")
         path = scope.get("path", "")
         reason = None
-        if not admin and not frame_route_allowed(method, path):
+        if role == "uploader":
+            if not route_allowed(UPLOADER_ROUTES, method, path):
+                reason = "This account can only view and upload photos"
+        elif role == "frame" and not route_allowed(FRAME_ROUTES, method, path):
             reason = "This account is for a frame and has no access to the web app"
         elif user and path in FRAME_SELF_PATHS:
             from starlette.concurrency import run_in_threadpool
@@ -238,7 +285,11 @@ class AccessControl:
             )
             await response(scope, receive, send)
             return
-        await self.app(scope, receive, send)
+        token = CURRENT_USER.set(user)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            CURRENT_USER.reset(token)
 
 
 app.add_middleware(AccessControl)
@@ -1024,7 +1075,16 @@ def api_restart_server():
 
 @app.get("/")
 def index():
+    if current_role() == "uploader":
+        return FileResponse(STATIC_DIR / "upload.html")
     return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/api/me")
+def api_me():
+    """Who is logged in, and what they may do."""
+    user = CURRENT_USER.get()
+    return {"user": user, "role": user_role(user)}
 
 
 @app.get("/images/{filename}")
@@ -1074,7 +1134,16 @@ def get_update_apk():
 @app.get("/api/images")
 def api_list_images():
     with db_conn() as db:
-        return {"images": list_images(db)}
+        images = list_images(db)
+    user = CURRENT_USER.get()
+    if user_role(user) == "uploader":
+        # Upload-only accounts see the photos but not the tags; they do
+        # learn which ones they uploaded themselves.
+        mine = source_tag(user)
+        for img in images:
+            img["mine"] = mine in img["tags"]
+            img["tags"] = []
+    return {"images": images}
 
 
 @app.get("/api/tags")
@@ -1207,6 +1276,11 @@ async def api_upload(
     """
     with db_conn() as db:
         new_tags = expand_upload_tags(upload_tag_templates(db))
+    user = CURRENT_USER.get()
+    if user_role(user) == "uploader":
+        # Upload-only accounts can't choose tags; their photos are marked
+        # with where they came from (plus the usual upload tags).
+        tags = source_tag(user)
     for name in clean_tags([tags or ""]):
         if name not in new_tags:
             new_tags.append(name)
@@ -1227,6 +1301,11 @@ async def api_upload(
         )
     if not saved:
         raise HTTPException(status_code=400, detail="No readable images uploaded")
+    if user_role(user) == "uploader":
+        for img in saved:
+            img["mine"] = True
+            img["tags"] = []
+        return {"ok": True, "images": saved, "skipped": skipped}
     return {"ok": True, "images": saved, "tags": new_tags, "skipped": skipped}
 
 
