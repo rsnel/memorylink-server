@@ -126,6 +126,14 @@ can't choose tags, delete or change anything. Uploading a photo that is
 already there adds a new copy with that tag and leaves the existing one as it
 is. Create the account with `htpasswd` as above.
 
+They can also delete photos they uploaded themselves (in the full-screen
+view). A deleted photo leaves the library and the frames, but its file is
+kept in `<data dir>/deleted/<username>/` (thumbnail in `thumbs/` below it).
+In the web app, **Settings › Deleted photos › Show deleted photos** lists them
+per user, with **Restore** (back with its tags and place in the order) and
+**Delete for good**. Deleting by an admin in the web app is permanent, as
+before.
+
 Only ports 80/443 need to be reachable from outside. Uvicorn stays bound to
 `127.0.0.1:8000`.
 

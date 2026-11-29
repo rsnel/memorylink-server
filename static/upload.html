@@ -84,6 +84,10 @@
   #viewerClose { top: 10px; right: 10px; }
   #viewerPrev { left: 10px; top: 50%; transform: translateY(-50%); }
   #viewerNext { right: 10px; top: 50%; transform: translateY(-50%); }
+  #viewer #viewerDelete {
+    bottom: 16px; left: 50%; transform: translateX(-50%);
+    font-size: 16px; background: var(--danger); border-radius: 8px;
+  }
 </style>
 </head>
 <body>
@@ -109,6 +113,7 @@
   <button id="viewerPrev" type="button" aria-label="Previous">‹</button>
   <button id="viewerNext" type="button" aria-label="Next">›</button>
   <button id="viewerClose" type="button" aria-label="Close">✕</button>
+  <button id="viewerDelete" type="button" hidden>Delete this photo</button>
 </div>
 <script>
 const $ = (sel) => document.querySelector(sel);
@@ -243,8 +248,34 @@ window.addEventListener("drop", (e) => {
 function openViewer(i) {
   viewIndex = i;
   $("#viewerImg").src = shown[i].url;
+  // You can delete the photos you uploaded yourself.
+  $("#viewerDelete").hidden = !shown[i].mine;
   $("#viewer").hidden = false;
 }
+
+$("#viewerDelete").addEventListener("click", async (e) => {
+  e.stopPropagation();
+  const img = shown[viewIndex];
+  if (!img || !img.mine) return;
+  if (!confirm("Delete this photo? It disappears from the photo frame.")) return;
+  try {
+    const res = await fetch("/api/images/" + img.id, { method: "DELETE" });
+    if (!res.ok) {
+      let msg = "HTTP " + res.status;
+      try { msg = (await res.json()).detail || msg; } catch (err) {}
+      throw new Error(msg);
+    }
+  } catch (err) {
+    setStatus("Could not delete the photo: " + err.message, "error");
+    return;
+  }
+  images = images.filter((x) => x.id !== img.id);
+  const at = viewIndex;
+  render();
+  setStatus("Photo deleted.", "ok");
+  if (shown.length) openViewer(Math.min(at, shown.length - 1));
+  else closeViewer();
+});
 function step(d) {
   if (!shown.length) return;
   openViewer((viewIndex + d + shown.length) % shown.length);

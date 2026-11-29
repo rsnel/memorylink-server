@@ -282,6 +282,30 @@
     overflow-y: auto;
     padding: 0 18px 24px;
   }
+  /* ---- deleted photos (full screen) ---- */
+  #trash {
+    position: fixed; inset: 0; z-index: 40;
+    background: var(--bg); overflow-y: auto;
+  }
+  #trash .trash-head {
+    position: sticky; top: 0; z-index: 1;
+    display: flex; align-items: center; gap: 12px;
+    padding: 12px 18px; background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  #trash .trash-head h2 { margin: 0; font-size: 18px; }
+  #trashBody { padding: 8px 18px 40px; }
+  #trashBody h3 { font-size: 15px; margin: 18px 0 8px; color: var(--muted); }
+  .trash-grid {
+    display: grid; gap: 10px;
+    grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  }
+  .trash-item { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .trash-item a { display: block; aspect-ratio: 4 / 3; background: var(--panel2); }
+  .trash-item img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .trash-item .meta { padding: 6px 8px; font-size: 12px; color: var(--muted); }
+  .trash-item .meta div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .trash-item .row { padding: 0 8px 8px; gap: 6px; }
+
   .drawer-head {
     position: sticky; top: 0; z-index: 1;
     background: var(--panel);
@@ -512,6 +536,20 @@
     </div>
   </details>
 
+  <details id="deletedSection">
+    <summary>Deleted photos</summary>
+    <div class="body">
+      <div class="hint">Photos that upload-only accounts deleted. They are kept in the
+        <code>deleted</code> folder of the data directory (one folder per user) until
+        you restore them or delete them for good.</div>
+      <div class="row">
+        <span id="trashCount" class="hint"></span>
+        <span class="spacer"></span>
+        <button id="openTrashBtn" type="button">Show deleted photos</button>
+      </div>
+    </div>
+  </details>
+
   <details id="bluetoothSection">
     <summary>Nearby Bluetooth devices</summary>
     <div class="body">
@@ -523,6 +561,16 @@
     </div>
   </details>
 </aside>
+
+<div id="trash" hidden>
+  <div class="trash-head">
+    <h2>Deleted photos</h2>
+    <span id="trashSummary" class="hint"></span>
+    <span class="spacer"></span>
+    <button id="closeTrashBtn" type="button">Close</button>
+  </div>
+  <div id="trashBody"></div>
+</div>
 
 <div id="dropZone" hidden>Drop photos to upload</div>
 <div id="toast" role="status" hidden></div>
@@ -2042,6 +2090,125 @@ async function logOut() {
   } catch (e) {}
 })();
 $("#logoutBtn").addEventListener("click", logOut);
+
+// ---- deleted photos (deleted by upload-only accounts) ----
+let deletedPhotos = [];
+
+async function loadDeleted() {
+  deletedPhotos = (await api("/api/deleted")).deleted || [];
+  const n = deletedPhotos.length;
+  $("#trashCount").textContent = n === 0 ? "None" : n === 1 ? "1 photo" : n + " photos";
+  return deletedPhotos;
+}
+
+function renderTrash() {
+  const body = $("#trashBody");
+  body.textContent = "";
+  const n = deletedPhotos.length;
+  $("#trashSummary").textContent = n === 1 ? "1 photo" : n + " photos";
+  if (!n) {
+    body.innerHTML = '<p class="hint">No deleted photos.</p>';
+    return;
+  }
+  const byUser = new Map();
+  for (const d of deletedPhotos) {
+    if (!byUser.has(d.deleted_by)) byUser.set(d.deleted_by, []);
+    byUser.get(d.deleted_by).push(d);
+  }
+  for (const [user, items] of byUser) {
+    const h = document.createElement("h3");
+    h.textContent = "Deleted by " + user + " (" + items.length + ")";
+    body.appendChild(h);
+    const grid = document.createElement("div");
+    grid.className = "trash-grid";
+    for (const d of items) {
+      const item = document.createElement("div");
+      item.className = "trash-item";
+      const link = document.createElement("a");
+      link.href = d.url;
+      link.target = "_blank";
+      link.rel = "noopener";
+      link.title = "Open full size";
+      const img = document.createElement("img");
+      img.loading = "lazy";
+      img.src = d.thumb;
+      img.alt = "";
+      link.appendChild(img);
+      item.appendChild(link);
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      const name = document.createElement("div");
+      name.textContent = d.name || "untitled";
+      name.title = d.name || "";
+      const when = document.createElement("div");
+      when.textContent = "Deleted " + new Date(d.deleted_at).toLocaleString();
+      const tags = document.createElement("div");
+      tags.textContent = d.tags.length ? d.tags.join(", ") : "no tags";
+      tags.title = tags.textContent;
+      meta.append(name, when, tags);
+      item.appendChild(meta);
+      const row = document.createElement("div");
+      row.className = "row";
+      const restore = document.createElement("button");
+      restore.className = "small primary";
+      restore.type = "button";
+      restore.textContent = "Restore";
+      restore.addEventListener("click", () => restoreDeleted(d));
+      const purge = document.createElement("button");
+      purge.className = "small danger";
+      purge.type = "button";
+      purge.textContent = "Delete for good";
+      purge.addEventListener("click", () => purgeDeleted(d));
+      row.append(restore, purge);
+      item.appendChild(row);
+      grid.appendChild(item);
+    }
+    body.appendChild(grid);
+  }
+}
+
+async function restoreDeleted(d) {
+  try {
+    await api("/api/deleted/" + d.id + "/restore", { method: "POST" });
+  } catch (e) {
+    toast("Could not restore the photo: " + e.message, "error");
+    return;
+  }
+  toast("Photo restored", "ok");
+  await loadDeleted();
+  renderTrash();
+  if (typeof loadImages === "function") loadImages().catch(() => {});
+}
+
+async function purgeDeleted(d) {
+  if (!confirm("Delete this photo for good? It can't be restored after this.")) return;
+  try {
+    await api("/api/deleted/" + d.id, { method: "DELETE" });
+  } catch (e) {
+    toast("Could not delete the photo: " + e.message, "error");
+    return;
+  }
+  await loadDeleted();
+  renderTrash();
+}
+
+$("#deletedSection").addEventListener("toggle", (e) => {
+  if (e.target.open) loadDeleted().catch(() => {});
+});
+$("#openTrashBtn").addEventListener("click", async () => {
+  try {
+    await loadDeleted();
+  } catch (e) {
+    toast("Could not load deleted photos: " + e.message, "error");
+    return;
+  }
+  renderTrash();
+  $("#trash").hidden = false;
+});
+$("#closeTrashBtn").addEventListener("click", () => { $("#trash").hidden = true; });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("#trash").hidden) $("#trash").hidden = true;
+});
 </script>
 </body>
 </html>

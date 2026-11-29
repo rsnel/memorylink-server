@@ -46,6 +46,9 @@ DATA_DIR = Path(
     os.getenv("MEMORYLINK_DATA_DIR", str(BASE_DIR / "data"))
 ).expanduser().resolve()
 THUMBS_DIR = DATA_DIR / "thumbs"
+# Photos deleted by upload-only accounts: DELETED_DIR/<user>/<file>, with the
+# thumbnail in DELETED_DIR/<user>/thumbs/<file>, until an admin restores them.
+DELETED_DIR = DATA_DIR / "deleted"
 SCALED_DIR = DATA_DIR / "scaled"
 STATIC_DIR = BASE_DIR / "static"
 DB_PATH = DATA_DIR / "frame.db"
@@ -96,7 +99,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 24
+SERVER_VERSION = 25
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -153,6 +156,7 @@ UPLOADER_ROUTES = [
     ("GET", "/api/me"),
     ("GET", "/api/images"),
     ("POST", "/api/images"),
+    ("DELETE", "/api/images/"),
     ("GET", "/images/"),
     ("GET", "/thumbs/"),
     ("GET", "/static/"),
@@ -338,6 +342,23 @@ def init_db() -> None:
                 height INTEGER,
                 position INTEGER,
                 created_at TEXT NOT NULL
+            )
+            """
+        )
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS deleted_images (
+                id INTEGER PRIMARY KEY,
+                filename TEXT NOT NULL,
+                original_name TEXT,
+                width INTEGER,
+                height INTEGER,
+                position INTEGER,
+                created_at TEXT NOT NULL,
+                tags TEXT NOT NULL DEFAULT '[]',
+                deleted_by TEXT NOT NULL,
+                folder TEXT NOT NULL,
+                deleted_at TEXT NOT NULL
             )
             """
         )
@@ -1783,8 +1804,186 @@ def delete_images(ids: list[int]) -> int:
 
 @app.delete("/api/images/{image_id}")
 def api_delete(image_id: int):
+    user = CURRENT_USER.get()
+    if user_role(user) == "uploader":
+        # Upload-only accounts may remove their own photos; they are kept
+        # in the deleted folder, so an admin can restore them.
+        move_to_deleted(image_id, user)
+        return {"ok": True}
     if not delete_images([image_id]):
         raise HTTPException(status_code=404, detail="Image not found")
+    return {"ok": True}
+
+
+def user_folder(user: str) -> str:
+    """A safe directory name for a username."""
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", user).strip(".") or "_"
+    return name[:64]
+
+
+def forget_image(db, image_id: int) -> None:
+    """Remove an image from the library (database only)."""
+    db.execute("DELETE FROM image_tags WHERE image_id = ?", (image_id,))
+    db.execute("DELETE FROM images WHERE id = ?", (image_id,))
+    db.execute(
+        "UPDATE frame_state SET current_image_id = NULL, mode = 'slideshow' "
+        "WHERE current_image_id = ?",
+        (image_id,),
+    )
+    db.execute(
+        "UPDATE frame_state SET shown_image_id = NULL, shown_at = NULL "
+        "WHERE shown_image_id = ?",
+        (image_id,),
+    )
+
+
+def move_to_deleted(image_id: int, user: str) -> None:
+    """Take a photo uploaded by [user] out of the library, keeping its files."""
+    folder = user_folder(user)
+    target = DELETED_DIR / folder
+    with db_conn() as db:
+        row = db.execute("SELECT * FROM images WHERE id = ?", (image_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Image not found")
+        tags = image_tags(db, image_id)
+        if source_tag(user) not in tags:
+            raise HTTPException(status_code=403, detail="You can only delete photos you uploaded")
+        (target / "thumbs").mkdir(parents=True, exist_ok=True)
+        filename = row["filename"]
+        if (DATA_DIR / filename).is_file():
+            os.replace(DATA_DIR / filename, target / filename)
+        try:
+            os.replace(THUMBS_DIR / filename, target / "thumbs" / filename)
+        except OSError:
+            pass
+        (SCALED_DIR / filename).unlink(missing_ok=True)
+        db.execute(
+            "INSERT OR REPLACE INTO deleted_images (id, filename, original_name, width, "
+            "height, position, created_at, tags, deleted_by, folder, deleted_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                row["id"], filename, row["original_name"], row["width"], row["height"],
+                row["position"], row["created_at"], json.dumps(tags), user, folder, now(),
+            ),
+        )
+        forget_image(db, image_id)
+        drop_unused_tags(db)
+        bump_all_frames(db)
+
+
+def deleted_row(db, deleted_id: int) -> sqlite3.Row:
+    row = db.execute("SELECT * FROM deleted_images WHERE id = ?", (deleted_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Deleted photo not found")
+    return row
+
+
+def deleted_file(row, thumb: bool = False) -> Path:
+    folder = DELETED_DIR / user_folder(row["folder"])
+    return (folder / "thumbs" if thumb else folder) / row["filename"]
+
+
+@app.get("/api/deleted")
+def api_deleted_list():
+    """Photos deleted by upload-only accounts, newest deletion first."""
+    with db_conn() as db:
+        rows = db.execute(
+            "SELECT * FROM deleted_images ORDER BY deleted_at DESC, id DESC"
+        ).fetchall()
+    return {
+        "deleted": [
+            {
+                "id": row["id"],
+                "name": row["original_name"],
+                "width": row["width"],
+                "height": row["height"],
+                "created_at": row["created_at"],
+                "deleted_at": row["deleted_at"],
+                "deleted_by": row["deleted_by"],
+                "tags": json.loads(row["tags"] or "[]"),
+                "url": f"/api/deleted/{row['id']}/image",
+                "thumb": f"/api/deleted/{row['id']}/thumb",
+            }
+            for row in rows
+        ]
+    }
+
+
+@app.get("/api/deleted/{deleted_id}/image")
+def api_deleted_image(deleted_id: int):
+    with db_conn() as db:
+        row = deleted_row(db, deleted_id)
+    path = deleted_file(row)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="File missing")
+    return FileResponse(path)
+
+
+@app.get("/api/deleted/{deleted_id}/thumb")
+def api_deleted_thumb(deleted_id: int):
+    with db_conn() as db:
+        row = deleted_row(db, deleted_id)
+    path = deleted_file(row, thumb=True)
+    if not path.is_file():
+        path = deleted_file(row)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="File missing")
+    return FileResponse(path)
+
+
+@app.post("/api/deleted/{deleted_id}/restore")
+def api_deleted_restore(deleted_id: int):
+    """Put a deleted photo back in the library, with its tags and place."""
+    with db_conn() as db:
+        row = deleted_row(db, deleted_id)
+        src = deleted_file(row)
+        if not src.is_file():
+            raise HTTPException(status_code=404, detail="The photo's file is missing")
+        filename = row["filename"]
+        if (DATA_DIR / filename).exists():
+            filename = uuid.uuid4().hex + Path(filename).suffix
+        os.replace(src, DATA_DIR / filename)
+        thumb = deleted_file(row, thumb=True)
+        try:
+            os.replace(thumb, THUMBS_DIR / filename)
+        except OSError:
+            pass
+        image_id = row["id"]
+        if db.execute("SELECT 1 FROM images WHERE id = ?", (image_id,)).fetchone():
+            image_id = None  # the id was reused somehow; take a new one
+        cur = db.execute(
+            "INSERT INTO images (id, filename, original_name, width, height, position, "
+            "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                image_id, filename, row["original_name"], row["width"], row["height"],
+                row["position"], row["created_at"],
+            ),
+        )
+        tags = json.loads(row["tags"] or "[]")
+        if tags:
+            add_image_tags(db, cur.lastrowid, tags)
+        db.execute("DELETE FROM deleted_images WHERE id = ?", (deleted_id,))
+        bump_all_frames(db)
+        image = db.execute("SELECT * FROM images WHERE id = ?", (cur.lastrowid,)).fetchone()
+        restored = image_dict(db, image)
+    if not (THUMBS_DIR / filename).is_file():
+        try:
+            with Image.open(DATA_DIR / filename) as img:
+                img.thumbnail((400, 400))
+                img.convert("RGB").save(THUMBS_DIR / filename, "JPEG", quality=85)
+        except OSError:
+            pass
+    return {"ok": True, "image": restored}
+
+
+@app.delete("/api/deleted/{deleted_id}")
+def api_deleted_purge(deleted_id: int):
+    """Remove a deleted photo for good."""
+    with db_conn() as db:
+        row = deleted_row(db, deleted_id)
+        for path in (deleted_file(row), deleted_file(row, thumb=True)):
+            path.unlink(missing_ok=True)
+        db.execute("DELETE FROM deleted_images WHERE id = ?", (deleted_id,))
     return {"ok": True}
 
 
