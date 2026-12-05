@@ -60,7 +60,7 @@ update status are per frame.
   hide photos with that tag, and a third time to stop filtering on it. With
   several tags included, choose whether a photo needs all of them or any of
   them. Hiding always wins.
-- **Start slideshow** — sends the filter, the interval and *Random order* to
+- **Start slideshow** — sends the filter, the interval and *Shuffle* to
   the selected frame. The text next to the button tells what the frame is
   playing, and turns yellow when the page shows something else than the frame
   was told.
@@ -162,8 +162,9 @@ display/slideshow/restart/update-status changes are scoped to one frame.
 The tag filter lives entirely on the server, so `GET /api/frame/current` already
 returns the filtered image list that the selected frame cycles through. The
 list is ordered by the gallery order; the frame displays it in that order unless
-the slideshow was started with `random: true`, in which case it picks each next
-image at random (never the one already on screen). The frame reports what it
+the slideshow was started with `random: true` (*Shuffle* in the web UI), in
+which case it shuffles: every image once per round in a random order, then a
+new round in a new order that doesn't start with the image on screen. The frame reports what it
 actually shows via `POST /api/frame/shown`, which the web UI shows as a green
 “On frame” badge for the selected frame. The app also keeps downloaded images
 in its local cache directory, so a restart does not re-download the library.

@@ -373,7 +373,7 @@
     <span class="row-label">Slideshow</span>
     <button id="slideshowBtn" class="primary" type="button">▶ Start slideshow</button>
     <label class="check muted">every <input id="interval" type="number" min="5" max="3600" value="30"> s</label>
-    <label class="check"><input id="randomOrder" type="checkbox"> Random order</label>
+    <label class="check" title="Every photo once, in a random order; then again in a new order"><input id="randomOrder" type="checkbox"> Shuffle</label>
     <span id="slideshowNote"></span>
   </div>
 
@@ -1497,7 +1497,7 @@ $("#slideshowBtn").addEventListener("click", async () => {
     await syncVersion();
     renderSlideshowNote();
     toast("Slideshow started: " + plural(visibleImages().length, "photo") + ", every " +
-      data.interval_seconds + " s, " + (data.random ? "random order" : "gallery order"), "ok");
+      data.interval_seconds + " s, " + (data.random ? "shuffled" : "gallery order"), "ok");
   } catch (e) {
     toast("Could not start the slideshow: " + e.message, "error");
   }
