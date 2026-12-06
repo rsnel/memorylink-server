@@ -104,7 +104,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 29
+SERVER_VERSION = 30
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -533,7 +533,8 @@ def init_db() -> None:
         if "account" not in cols:
             db.execute("ALTER TABLE frame_state ADD COLUMN account TEXT")
         # What kind of frame it is (reported by the frame).
-        for col in ("platform", "display_type", "display_colors", "device_model", "os_version"):
+        for col in ("platform", "display_type", "display_colors", "device_model", "os_version",
+                    "next_contact_at"):
             if col not in cols:
                 db.execute(f"ALTER TABLE frame_state ADD COLUMN {col} TEXT")
 
@@ -950,7 +951,20 @@ def frame_online(state) -> bool:
     if seen_at.tzinfo is None:
         seen_at = seen_at.replace(tzinfo=timezone.utc)
     age = (datetime.now(timezone.utc) - seen_at).total_seconds()
-    return age <= ONLINE_TIMEOUT_SECONDS
+    if age <= ONLINE_TIMEOUT_SECONDS:
+        return True
+    # Frames that sleep between contacts (e-ink) say when they come back;
+    # until then (plus some slack) they count as online.
+    nxt = state["next_contact_at"] if "next_contact_at" in state.keys() else None
+    if nxt:
+        try:
+            nxt_at = datetime.fromisoformat(nxt)
+        except ValueError:
+            return False
+        if nxt_at.tzinfo is None:
+            nxt_at = nxt_at.replace(tzinfo=timezone.utc)
+        return datetime.now(timezone.utc) <= nxt_at + timedelta(seconds=ONLINE_TIMEOUT_SECONDS + 60)
+    return False
 
 
 def server_files_version() -> int:
@@ -2670,7 +2684,7 @@ def forget_dithered(filename: str) -> None:
     if not DITHERED_DIR.is_dir():
         return
     stem = Path(filename).stem
-    for path in DITHERED_DIR.glob(f"{stem}_*.png"):
+    for path in DITHERED_DIR.glob(f"{stem}_*"):
         path.unlink(missing_ok=True)
 
 
@@ -2702,9 +2716,17 @@ def dithered_image(source: Path, width: int, height: int, mode: str, colors: lis
 
 
 @app.get("/api/frame/image/{image_id}")
-def api_frame_image(image_id: int, frame_id: str = FRAME_ID):
+def api_frame_image(
+    image_id: int, frame_id: str = FRAME_ID, format: str = "png", rotate: int = 0
+):
     """A photo as an e-ink frame should show it: its panel's size and
-    colours (PNG, palette). Made once per photo, size, mode and palette."""
+    colours (PNG, palette). Made once per photo, size, mode and palette.
+
+    rotate (0, 90, 180, 270): turn the picture clockwise afterwards, for a
+    panel mounted differently from the way it scans (the frame reports its
+    screen as it is seen). format=raw4: no PNG but the palette indices, two
+    pixels per byte (first pixel in the high nibble), row by row, so a
+    small microcontroller can stream it straight to the panel."""
     with db_conn() as db:
         state = ensure_frame(db, frame_id)
         row = db.execute("SELECT filename FROM images WHERE id = ?", (image_id,)).fetchone()
@@ -2726,7 +2748,36 @@ def api_frame_image(image_id: int, frame_id: str = FRAME_ID):
         tmp = path.with_suffix(".part")
         image.save(tmp, "PNG", optimize=True)
         tmp.replace(path)
-    return FileResponse(path, media_type="image/png")
+    if rotate not in (0, 90, 180, 270):
+        raise HTTPException(status_code=400, detail="rotate must be 0, 90, 180 or 270")
+    if format not in ("png", "raw4"):
+        raise HTTPException(status_code=400, detail="format must be png or raw4")
+    if rotate == 0 and format == "png":
+        return FileResponse(path, media_type="image/png")
+    out = path.with_name(f"{path.stem}_r{rotate}.{'bin' if format == 'raw4' else 'png'}")
+    if not out.is_file():
+        with Image.open(path) as dithered:
+            img = dithered.copy()
+        if rotate:
+            img = img.transpose({90: Image.Transpose.ROTATE_270, 180: Image.Transpose.ROTATE_180,
+                                 270: Image.Transpose.ROTATE_90}[rotate])
+        tmp = out.with_suffix(".part")
+        if format == "png":
+            img.save(tmp, "PNG", optimize=True)
+        else:
+            if len(colors) > 16:
+                raise HTTPException(status_code=400, detail="raw4 needs at most 16 colours")
+            data = img.tobytes()  # one palette index per pixel
+            w = img.width
+            packed = bytearray()
+            for y in range(img.height):
+                row_bytes = data[y * w:(y + 1) * w]
+                if w % 2:
+                    row_bytes += b"\x00"
+                packed += bytes((row_bytes[i] << 4) | row_bytes[i + 1] for i in range(0, len(row_bytes), 2))
+            tmp.write_bytes(bytes(packed))
+        tmp.replace(out)
+    return FileResponse(out, media_type="application/octet-stream" if format == "raw4" else "image/png")
 
 
 @app.get("/api/frame/current")
@@ -2875,6 +2926,7 @@ def api_frame_heartbeat(
     display_colors: str | None = None,
     device_model: str | None = None,
     os_version: str | None = None,
+    sleep_seconds: int | None = None,
 ):
     """Mark the frame as alive; called on every poll (and when it turns).
 
@@ -2903,6 +2955,12 @@ def api_frame_heartbeat(
             kind_updates["device_model"] = device_model.strip()[:80] or None
         if os_version is not None:
             kind_updates["os_version"] = os_version.strip()[:40] or None
+        # A frame that sleeps until its next contact (e-ink) says how long.
+        if sleep_seconds is not None:
+            kind_updates["next_contact_at"] = (
+                (datetime.now(timezone.utc) + timedelta(seconds=max(0, min(sleep_seconds, 7 * 86400)))).isoformat()
+                if sleep_seconds > 0 else None
+            )
         if kind_updates:
             sets = ", ".join(f"{k} = ?" for k in kind_updates)
             db.execute(
