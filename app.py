@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
@@ -38,7 +39,7 @@ from pathlib import Path
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -67,6 +68,10 @@ STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
 FRAME_ID = "default"
 DEFAULT_INTERVAL = 30
+# E-ink frames redraw slowly (and often run on a battery): their slideshow
+# interval is at least this long (seconds), at most a day.
+EINK_MIN_INTERVAL = int(os.getenv("MEMORYLINK_EINK_MIN_INTERVAL", "600"))
+EINK_MAX_INTERVAL = 24 * 3600
 FRAME_W, FRAME_H = 1080, 1920
 MAX_APK_BYTES = 200 * 1024 * 1024
 MAX_GITHUB_DOWNLOAD_BYTES = MAX_APK_BYTES + 20 * 1024 * 1024
@@ -99,7 +104,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 28
+SERVER_VERSION = 29
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -137,6 +142,7 @@ FRAME_ROUTES = [
     ("GET", "/api/update"),
     ("POST", "/api/frame/update-result"),
     ("POST", "/api/bluetooth"),
+    ("GET", "/api/frame/image/"),
     ("GET", "/images/"),
     ("GET", "/update/"),
     ("GET", "/update.apk"),
@@ -526,6 +532,10 @@ def init_db() -> None:
             db.execute("ALTER TABLE frame_state ADD COLUMN update_result_at TEXT")
         if "account" not in cols:
             db.execute("ALTER TABLE frame_state ADD COLUMN account TEXT")
+        # What kind of frame it is (reported by the frame).
+        for col in ("platform", "display_type", "display_colors", "device_model", "os_version"):
+            if col not in cols:
+                db.execute(f"ALTER TABLE frame_state ADD COLUMN {col} TEXT")
 
         # Give existing libraries a manual order: the order they were shown in
         # before reordering existed (newest first).
@@ -599,6 +609,75 @@ def orientation_lock(state) -> str:
     return value if value in ORIENTATIONS else "auto"
 
 
+# ---- frame types -----------------------------------------------------------
+#
+# A frame reports its platform ("android" for the app; e.g. "esp32" later) and
+# its display: "lcd" (full colour) or "eink" with the colours it can show.
+# Frames that never reported one are the Android app (older builds).
+
+KNOWN_PLATFORMS = {"android", "esp32"}
+KNOWN_DISPLAYS = {"lcd", "eink"}
+
+
+def frame_platform(state) -> str:
+    return (state["platform"] if "platform" in state.keys() else None) or "android"
+
+
+def frame_display_type(state) -> str:
+    return (state["display_type"] if "display_type" in state.keys() else None) or "lcd"
+
+
+def frame_colors(state) -> list[str] | None:
+    """The e-ink panel's colours (#rrggbb), if the frame reported them."""
+    raw = state["display_colors"] if "display_colors" in state.keys() else None
+    if not raw:
+        return None
+    try:
+        colors = json.loads(raw)
+    except ValueError:
+        return None
+    return colors or None
+
+
+def frame_features(state) -> dict:
+    """What the server and web app offer for this kind of frame. For now
+    everything frame-specific is Android only (updates, sleep, restart,
+    orientation, clock, transitions, Bluetooth)."""
+    android = frame_platform(state) == "android"
+    return {
+        "updates": android,
+        "sleep": android,
+        "restart": android,
+        "orientation": android,
+        "clock": android,
+        "transitions": android,
+        "bluetooth": android,
+        "dithered_images": frame_display_type(state) == "eink",
+    }
+
+
+def frame_kind(state) -> dict:
+    display = frame_display_type(state)
+    colors = frame_colors(state)
+    if display == "eink" and not colors:
+        colors = ["#000000", "#ffffff"]
+    return {
+        "platform": frame_platform(state),
+        "display_type": display,
+        "colors": colors if display == "eink" else None,
+        "model": state["device_model"] if "device_model" in state.keys() else None,
+        "os_version": state["os_version"] if "os_version" in state.keys() else None,
+        "features": frame_features(state),
+        "interval_min": EINK_MIN_INTERVAL if display == "eink" else 5,
+        "interval_max": EINK_MAX_INTERVAL if display == "eink" else 3600,
+    }
+
+
+def clamp_interval(state, seconds: int) -> int:
+    kind = frame_kind(state)
+    return max(kind["interval_min"], min(kind["interval_max"], seconds))
+
+
 def screen_dict(state) -> dict | None:
     """The frame's screen in pixels as it is held now, if it reported it."""
     keys = state.keys()
@@ -664,6 +743,7 @@ def frame_public(state: sqlite3.Row) -> dict:
         "account": state["account"],
         "account_admin": bool(state["account"]) and is_admin(state["account"]),
         "accounts_enabled": bool(ADMIN_USERS),
+        "kind": frame_kind(state),
     }
 
 
@@ -894,7 +974,8 @@ def version_info(state) -> dict:
     frame_code = state["frame_version_code"]
     update_status = state["update_status"] or "pending"
     frame_behind = bool(
-        frame_code
+        frame_features(state)["updates"]
+        and frame_code
         and queued_build
         and queued_build > frame_code
         and update_status not in ("installed", "canceled", "installing")
@@ -1532,16 +1613,20 @@ def record_update(
 ) -> dict | None:
     """Queue an APK for the selected frame, or for every known frame."""
     with db_conn() as db:
-        frames = db.execute("SELECT id, update_id FROM frame_state").fetchall()
+        frames = db.execute("SELECT id, update_id, platform FROM frame_state").fetchall()
         if not frames:
             ensure_frame(db, frame_id)
-            frames = db.execute("SELECT id, update_id FROM frame_state").fetchall()
+            frames = db.execute("SELECT id, update_id, platform FROM frame_state").fetchall()
         # A legacy caller without a frame id should not recreate a "default"
         # row when real frames exist; use the first frame instead.
         known = {frame["id"] for frame in frames}
         target_id = frame_id if frame_id in known else frames[0]["id"]
         if not all_frames:
             frames = [frame for frame in frames if frame["id"] == target_id]
+        # APKs are for the Android app only.
+        frames = [frame for frame in frames if (frame["platform"] or "android") == "android"]
+        if not frames:
+            raise HTTPException(status_code=400, detail="Updates are only for Android frames")
         uploaded = now()
         # Update ids are the push time in milliseconds (and always more than
         # the frame's previous one). A frame skips updates with an id at or
@@ -1911,6 +1996,7 @@ def delete_images(ids: list[int]) -> int:
                 path.unlink(missing_ok=True)
             except OSError:
                 pass
+        forget_dithered(filename)
     return len(filenames)
 
 
@@ -2251,11 +2337,12 @@ class SlideshowRequest(BaseModel):
 
 @app.post("/api/frame/slideshow")
 def api_slideshow(req: SlideshowRequest, frame_id: str = FRAME_ID):
-    interval = max(5, min(3600, req.interval_seconds))
     tags = clean_tags(req.tags)
     excludes = clean_tags(req.exclude_tags)
     with db_conn() as db:
         state = ensure_frame(db, frame_id)
+        # E-ink frames get a much longer minimum interval.
+        interval = clamp_interval(state, req.interval_seconds)
         db.execute(
             "UPDATE frame_state SET mode = 'slideshow', interval_seconds = ?, "
             "tag_filter = ?, exclude_tags = ?, match_all = ?, random = ?, "
@@ -2383,6 +2470,8 @@ def api_frame_sleep(req: SleepRequest, frame_id: str = FRAME_ID):
         raise HTTPException(status_code=400, detail="Action must be sleep or wake")
     with db_conn() as db:
         state = ensure_frame(db, frame_id)
+        if not frame_features(state)["sleep"]:
+            raise HTTPException(status_code=400, detail="This kind of frame has no sleep control yet")
         db.execute(
             "UPDATE frame_state SET sleep_cmd = ?, sleep_cmd_id = MAX(sleep_cmd_id + 1, ?), "
             "sleep_cmd_at = ? WHERE id = ?",
@@ -2531,11 +2620,19 @@ def build_frame_state(frame_id: str = FRAME_ID) -> dict:
             else:
                 single = image_dict(db, row)
 
+    kind = frame_kind(state)
+    if kind["features"]["dithered_images"]:
+        # E-ink frames fetch photos already scaled and dithered for their panel.
+        fid = urllib.parse.quote(state["id"])
+        for ref in ([single] if single else []) + images + library:
+            ref["display_url"] = f"/api/frame/image/{ref['id']}?frame_id={fid}"
+
     return {
         "frame_id": state["id"],
+        "kind": kind,
         "mode": mode,
         "version": state["version"],
-        "interval_seconds": state["interval_seconds"],
+        "interval_seconds": clamp_interval(state, state["interval_seconds"]),
         "image": single,
         "images": images,
         "library": library,
@@ -2558,9 +2655,78 @@ def build_frame_state(frame_id: str = FRAME_ID) -> dict:
         "last_seen_at": state["last_seen_at"],
         "restart_id": state["restart_id"],
         "online": frame_online(state),
-        "update": update_dict(state),
+        "update": update_dict(state) if kind["features"]["updates"] else None,
         "version_info": version_info(state),
     }
+
+
+# ---- dithered images for e-ink frames --------------------------------------
+
+DITHERED_DIR = DATA_DIR / "dithered"
+
+
+def forget_dithered(filename: str) -> None:
+    """Remove the cached dithered copies of a photo."""
+    if not DITHERED_DIR.is_dir():
+        return
+    stem = Path(filename).stem
+    for path in DITHERED_DIR.glob(f"{stem}_*.png"):
+        path.unlink(missing_ok=True)
+
+
+def dithered_image(source: Path, width: int, height: int, mode: str, colors: list[str]) -> Image.Image:
+    """The photo at the panel's size (as the display mode asks) in the
+    panel's colours, Floyd-Steinberg dithered."""
+    with Image.open(source) as opened:
+        img = ImageOps.exif_transpose(opened).convert("RGB")
+    if mode in ("fill", "pan"):
+        img = ImageOps.fit(img, (width, height), Image.LANCZOS)
+    else:
+        fitted = ImageOps.contain(img, (width, height), Image.LANCZOS)
+        if mode == "blur":
+            canvas = ImageOps.fit(img, (width, height), Image.BILINEAR).filter(
+                ImageFilter.GaussianBlur(max(width, height) / 40)
+            )
+        else:
+            # The 'black border' of LCD frames is paper white on e-ink.
+            canvas = Image.new("RGB", (width, height), "white")
+        canvas.paste(fitted, ((width - fitted.width) // 2, (height - fitted.height) // 2))
+        img = canvas
+    palette = []
+    for color in colors:
+        palette += [int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)]
+    palette += palette[:3] * (256 - len(colors))
+    pal_img = Image.new("P", (1, 1))
+    pal_img.putpalette(palette)
+    return img.quantize(palette=pal_img, dither=Image.Dither.FLOYDSTEINBERG)
+
+
+@app.get("/api/frame/image/{image_id}")
+def api_frame_image(image_id: int, frame_id: str = FRAME_ID):
+    """A photo as an e-ink frame should show it: its panel's size and
+    colours (PNG, palette). Made once per photo, size, mode and palette."""
+    with db_conn() as db:
+        state = ensure_frame(db, frame_id)
+        row = db.execute("SELECT filename FROM images WHERE id = ?", (image_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Image not found")
+    kind = frame_kind(state)
+    screen = screen_dict(state)
+    if kind["display_type"] != "eink" or not screen:
+        raise HTTPException(status_code=400, detail="Only for e-ink frames that reported their size")
+    width, height = screen["width"], screen["height"]
+    mode = display_mode(state)
+    colors = kind["colors"]
+    key = hashlib.sha1(",".join(colors).encode()).hexdigest()[:10]
+    stem = Path(row["filename"]).stem
+    path = DITHERED_DIR / f"{stem}_{width}x{height}_{mode}_{key}.png"
+    if not path.is_file():
+        DITHERED_DIR.mkdir(parents=True, exist_ok=True)
+        image = dithered_image(DATA_DIR / row["filename"], width, height, mode, colors)
+        tmp = path.with_suffix(".part")
+        image.save(tmp, "PNG", optimize=True)
+        tmp.replace(path)
+    return FileResponse(path, media_type="image/png")
 
 
 @app.get("/api/frame/current")
@@ -2673,8 +2839,9 @@ def api_frame_status(frame_id: str = FRAME_ID):
         "last_seen_at": state["last_seen_at"],
         "restart_id": state["restart_id"],
         "online": frame_online(state),
-        "update": update_dict(state),
+        "update": update_dict(state) if frame_features(state)["updates"] else None,
         "version_info": version_info(state),
+        "kind": frame_kind(state),
     }
 
 
@@ -2683,6 +2850,8 @@ def api_frame_restart(frame_id: str = FRAME_ID):
     """Ask the selected frame to restart itself on its next poll."""
     with db_conn() as db:
         state = ensure_frame(db, frame_id)
+        if not frame_features(state)["restart"]:
+            raise HTTPException(status_code=400, detail="This kind of frame can't be restarted from here")
         db.execute(
             "UPDATE frame_state SET restart_id = MAX(restart_id + 1, ?) WHERE id = ?",
             (command_stamp(), state["id"]),
@@ -2701,10 +2870,45 @@ def api_frame_heartbeat(
     screen_height: int | None = None,
     asleep: bool | None = None,
     frame_id: str = FRAME_ID,
+    platform: str | None = None,
+    display_type: str | None = None,
+    display_colors: str | None = None,
+    device_model: str | None = None,
+    os_version: str | None = None,
 ):
-    """Mark the frame as alive; called on every poll (and when it turns)."""
+    """Mark the frame as alive; called on every poll (and when it turns).
+
+    Frames also say what they are: platform (android, esp32), display type
+    (lcd, eink) and for e-ink the colours it can show, as comma-separated
+    #rrggbb values (e.g. "#000000,#ffffff,#ff0000").
+    """
     with db_conn() as db:
         state = ensure_frame(db, frame_id)
+        kind_updates = {}
+        if platform:
+            p = platform.strip().lower()[:20]
+            if re.fullmatch(r"[a-z0-9_-]+", p):
+                kind_updates["platform"] = p
+        if display_type:
+            d = display_type.strip().lower()
+            if d in KNOWN_DISPLAYS:
+                kind_updates["display_type"] = d
+        if display_colors is not None:
+            colors = [
+                c.strip().lower() for c in display_colors.split(",")
+                if re.fullmatch(r"#[0-9a-fA-F]{6}", c.strip())
+            ][:256]
+            kind_updates["display_colors"] = json.dumps(colors) if colors else None
+        if device_model is not None:
+            kind_updates["device_model"] = device_model.strip()[:80] or None
+        if os_version is not None:
+            kind_updates["os_version"] = os_version.strip()[:40] or None
+        if kind_updates:
+            sets = ", ".join(f"{k} = ?" for k in kind_updates)
+            db.execute(
+                f"UPDATE frame_state SET {sets} WHERE id = ?",
+                (*kind_updates.values(), state["id"]),
+            )
         if asleep is not None:
             db.execute(
                 "UPDATE frame_state SET frame_asleep = ? WHERE id = ?",

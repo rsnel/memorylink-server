@@ -441,6 +441,9 @@
         <button id="removeFrameBtn" class="small danger" type="button" disabled>Remove frame</button>
       </div>
       <div class="row">
+        <span id="frameKind" class="hint"></span>
+      </div>
+      <div class="row">
         <span id="frameAccount" class="hint"></span>
         <span class="spacer"></span>
         <button id="unlinkAccountBtn" class="small" type="button" hidden>Unlink account</button>
@@ -451,12 +454,14 @@
   <details open>
     <summary>Display</summary>
     <div class="body">
-      <label class="check"><input id="showClock" type="checkbox"> Show clock and date</label>
+      <label class="check" data-feature="clock"><input id="showClock" type="checkbox"> Show clock and date</label>
+      <div data-feature="orientation">
       <div>Screen orientation</div>
       <div id="orientationModes" class="list" role="radiogroup" aria-label="Screen orientation">
         <label class="check"><input type="radio" name="orientation" value="auto"> Follow the tablet when it is turned</label>
         <label class="check"><input type="radio" name="orientation" value="portrait"> Always upright (portrait)</label>
         <label class="check"><input type="radio" name="orientation" value="landscape"> Always on its side (landscape)</label>
+      </div>
       </div>
       <div>Photos that don't have the shape of the screen</div>
       <div id="displayModes" class="list" role="radiogroup" aria-label="How photos fill the screen">
@@ -465,6 +470,7 @@
         <label class="check"><input type="radio" name="displayMode" value="blur"> Whole photo, blurred zoomed border</label>
         <label class="check"><input type="radio" name="displayMode" value="pan"> Zoomed in to fill the screen, slowly panning across</label>
       </div>
+      <div data-feature="sleep">
       <label class="check"><input id="sleepScheduleOn" type="checkbox"> Sleep every night</label>
       <div id="sleepTimes" hidden>
         <div class="row">
@@ -475,11 +481,14 @@
         <div class="hint">In the frame's own time. Sleep and Wake (next to the frame's name)
           hold until the next scheduled switch; touching the frame wakes it too.</div>
       </div>
+      </div>
+      <div data-feature="transitions">
       <div>
         <div>Transitions</div>
         <div class="hint">None ticked means all of them are used.</div>
       </div>
       <div id="transitionPanel" class="grid2"></div>
+      </div>
     </div>
   </details>
 
@@ -504,7 +513,7 @@
     </div>
   </details>
 
-  <details id="softwareSection">
+  <details id="softwareSection" data-feature="updates">
     <summary>Frame software</summary>
     <div class="body">
       <div id="versionInfo" class="muted"></div>
@@ -1060,7 +1069,7 @@ function updateFrameStatus() {
     : sleeping ? "Frame sleeping" : "Frame online";
   el.className = "pill " + (!frameOnline ? "offline" : sleeping ? "sleeping" : "online");
   const btn = $("#sleepBtn");
-  btn.hidden = !currentFrameId;
+  btn.hidden = !currentFrameId || !frameHas("sleep");
   btn.textContent = sleeping ? "☀ Wake" : "☾ Sleep";
   btn.title = sleeping ? "Wake the frame up" : "Put the frame to sleep (screen off)";
   updateRemoveFrameButton();
@@ -1140,6 +1149,7 @@ async function loadFrameState() {
   try {
     const data = await api(withFrame("/api/frame/current"));
     applyFrameInfo(data);
+    applyFrameKind(data.kind);
     stateVersion = data.version;
     $("#interval").value = frame.interval_seconds;
     $("#randomOrder").checked = frame.random;
@@ -1171,6 +1181,7 @@ async function refreshStatus() {
   let data;
   try { data = await api(withFrame("/api/frame/status")); } catch (e) { return; }
   applyFrameInfo(data);
+  if (data.kind) applyFrameKind(data.kind);
   const next = data.shown_image_id ?? null;
   const nextOnline = !!data.online;
   if ((next !== shownId || nextOnline !== frameOnline) && !draggedCard) {
@@ -2232,6 +2243,63 @@ $("#closeTrashBtn").addEventListener("click", () => { $("#trash").hidden = true;
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("#trash").hidden) $("#trash").hidden = true;
 });
+
+// ---- frame types ----
+// What kind of frame is selected (platform, display), and what the web app
+// offers for it: controls of other features are hidden.
+let frameKindInfo = null;
+
+function frameHas(feature) {
+  return !frameKindInfo || !frameKindInfo.features || frameKindInfo.features[feature] !== false;
+}
+
+const PLATFORM_NAMES = { android: "Android app", esp32: "ESP32" };
+
+function describeFrameKind(kind) {
+  if (!kind) return "";
+  const parts = [PLATFORM_NAMES[kind.platform] || kind.platform];
+  if (kind.display_type === "eink") {
+    const n = kind.colors ? kind.colors.length : 2;
+    parts.push("e-ink, " + n + " colours");
+  } else {
+    parts.push("LCD, full colour");
+  }
+  const device = [kind.model, kind.os_version].filter(Boolean).join(", ");
+  if (device) parts.push(device);
+  return "Type: " + parts.join(" · ");
+}
+
+function applyFrameKind(kind) {
+  frameKindInfo = kind || null;
+  const el = $("#frameKind");
+  el.textContent = describeFrameKind(kind);
+  el.querySelectorAll(".swatch").forEach((s) => s.remove());
+  if (kind && kind.display_type === "eink" && kind.colors) {
+    for (const color of kind.colors) {
+      const sw = document.createElement("span");
+      sw.className = "swatch";
+      sw.title = color;
+      sw.style.cssText = "display:inline-block;width:.9em;height:.9em;margin-left:3px;" +
+        "vertical-align:middle;border:1px solid var(--line);border-radius:2px;background:" + color;
+      el.appendChild(sw);
+    }
+  }
+  document.querySelectorAll("[data-feature]").forEach((node) => {
+    node.hidden = !frameHas(node.dataset.feature);
+  });
+  // E-ink frames redraw slowly: their interval has a higher minimum.
+  const interval = $("#interval");
+  if (kind && kind.interval_min) {
+    interval.min = kind.interval_min;
+    interval.max = kind.interval_max;
+    interval.title = "Between " + kind.interval_min + " and " + kind.interval_max + " seconds";
+  } else {
+    interval.min = 5;
+    interval.max = 3600;
+    interval.title = "";
+  }
+  updateFrameStatus();
+}
 </script>
 </body>
 </html>
