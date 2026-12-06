@@ -99,7 +99,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 26
+SERVER_VERSION = 27
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -1532,8 +1532,13 @@ def record_update(
         if not all_frames:
             frames = [frame for frame in frames if frame["id"] == target_id]
         uploaded = now()
+        # Update ids are the push time in milliseconds (and always more than
+        # the frame's previous one). A frame skips updates with an id at or
+        # below the last one it handled, so ids must never go back, also not
+        # for a frame that was removed and came back (its row starts over).
+        stamp = int(time.time() * 1000)
         for frame in frames:
-            update_id = (frame["update_id"] or 0) + 1
+            update_id = max((frame["update_id"] or 0) + 1, stamp)
             db.execute(
                 "UPDATE frame_state SET update_id = ?, update_name = ?, "
                 "update_sha256 = ?, update_size = ?, update_uploaded_at = ?, "
