@@ -99,7 +99,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 27
+SERVER_VERSION = 28
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -1516,6 +1516,17 @@ def prune_update_apks(db) -> None:
             path.unlink(missing_ok=True)
 
 
+def command_stamp() -> int:
+    """Id for a command to a frame: the time in milliseconds.
+
+    Frames remember the last update and restart they handled and ignore
+    ids at or below it (and repeat ids for sleep/wake), so ids must never
+    go back, also not for a frame that was removed and came back (its row,
+    with the counters, starts over).
+    """
+    return int(time.time() * 1000)
+
+
 def record_update(
     name: str, sha256: str, size: int, frame_id: str = FRAME_ID, all_frames: bool = False
 ) -> dict | None:
@@ -1536,7 +1547,7 @@ def record_update(
         # the frame's previous one). A frame skips updates with an id at or
         # below the last one it handled, so ids must never go back, also not
         # for a frame that was removed and came back (its row starts over).
-        stamp = int(time.time() * 1000)
+        stamp = command_stamp()
         for frame in frames:
             update_id = max((frame["update_id"] or 0) + 1, stamp)
             db.execute(
@@ -2373,9 +2384,9 @@ def api_frame_sleep(req: SleepRequest, frame_id: str = FRAME_ID):
     with db_conn() as db:
         state = ensure_frame(db, frame_id)
         db.execute(
-            "UPDATE frame_state SET sleep_cmd = ?, sleep_cmd_id = sleep_cmd_id + 1, "
+            "UPDATE frame_state SET sleep_cmd = ?, sleep_cmd_id = MAX(sleep_cmd_id + 1, ?), "
             "sleep_cmd_at = ? WHERE id = ?",
-            (action, now(), state["id"]),
+            (action, command_stamp(), now(), state["id"]),
         )
         state = ensure_frame(db, state["id"])
     return {"ok": True, "sleep": sleep_dict(state)}
@@ -2673,8 +2684,8 @@ def api_frame_restart(frame_id: str = FRAME_ID):
     with db_conn() as db:
         state = ensure_frame(db, frame_id)
         db.execute(
-            "UPDATE frame_state SET restart_id = restart_id + 1 WHERE id = ?",
-            (state["id"],),
+            "UPDATE frame_state SET restart_id = MAX(restart_id + 1, ?) WHERE id = ?",
+            (command_stamp(), state["id"]),
         )
         state = db.execute(
             "SELECT restart_id FROM frame_state WHERE id = ?", (state["id"],)
