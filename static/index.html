@@ -672,10 +672,18 @@ const sendJson = (path, method, body) => api(path, {
 });
 
 // Update actions go to the selected frame, or to all of them when ticked.
+// The selected frame as confirmation dialogs name it: “Woonkamer”.
+function currentFrameLabel() {
+  const f = frames.find((x) => x.id === currentFrameId);
+  const name = f ? (f.display_name || f.short_id || f.id) : "";
+  return name ? "“" + name + "”" : "this frame";
+}
+
 const updateTarget = (path) => {
   const all = $("#updateAllFrames").checked;
   return { url: withFrame(path) + (all ? "&all_frames=true" : ""),
-           who: all ? "all frames" : ($("#frameName").value.trim() || "this frame") };
+           all,
+           who: all ? "ALL frames" : "frame " + currentFrameLabel() };
 };
 
 const withFrame = (path) => {
@@ -995,7 +1003,8 @@ function renderFrameAccount(f) {
 $("#unlinkAccountBtn").addEventListener("click", async () => {
   const f = frames.find((x) => x.id === currentFrameId);
   if (!f || !f.account) return;
-  if (!confirm("Unlink account " + f.account + " from this frame? The next frame that logs in with it will be linked to it.")) return;
+  if (!confirm("Unlink account " + f.account + " from frame " + currentFrameLabel() +
+    "? The next frame that logs in with it will be linked to it.")) return;
   try {
     const data = await api("/api/frames/" + encodeURIComponent(f.id) + "/unlink-account", { method: "POST" });
     Object.assign(f, data.frame);
@@ -1977,11 +1986,15 @@ $("#tagManager").addEventListener("click", async (e) => {
 $("#apkInput").addEventListener("change", async (e) => {
   const file = e.target.files[0];
   if (!file) return;
+  const t = updateTarget("/api/update");
+  if (!confirm("Push " + file.name + " to " + t.who + "?")) {
+    e.target.value = "";
+    return;
+  }
   const fd = new FormData();
   fd.append("apk", file);
   toast("Uploading update…", "busy");
   try {
-    const t = updateTarget("/api/update");
     const data = await api(t.url, { method: "POST", body: fd });
     renderUpdateInfo(data.update);
     toast("Update queued for " + t.who + " — approve the install on the frame", "ok");
@@ -2062,7 +2075,7 @@ $("#pushDownloadedBtn").addEventListener("click", async () => {
 $("#restartServerBtn").addEventListener("click", restartServer);
 
 $("#restartFrameBtn").addEventListener("click", async () => {
-  if (!confirm("Restart the frame app now?")) return;
+  if (!confirm("Restart the app on frame " + currentFrameLabel() + " now?")) return;
   try {
     await api(withFrame("/api/frame/restart"), { method: "POST" });
     toast(frameOnline ? "Frame restart requested" : "Frame is offline; restart queued", "ok");
