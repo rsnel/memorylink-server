@@ -32,7 +32,7 @@ import urllib.request
 import uuid
 import zipfile
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
@@ -99,7 +99,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 25
+SERVER_VERSION = 26
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -397,6 +397,18 @@ def init_db() -> None:
                 last_seen TEXT NOT NULL,
                 seen_count INTEGER NOT NULL DEFAULT 1,
                 comment TEXT
+            )
+            """
+        )
+        # Which frame saw which device, and when.
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bluetooth_seen_by (
+                address TEXT NOT NULL,
+                frame_id TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                seen_count INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (address, frame_id)
             )
             """
         )
@@ -1240,12 +1252,46 @@ class BluetoothReport(BaseModel):
     devices: list[BluetoothDeviceIn]
 
 
+# Devices without a comment that no frame has seen for this many days are
+# forgotten (phones change their Bluetooth address every few minutes, so the
+# list would otherwise keep growing).
+BT_FORGET_DAYS = int(os.getenv("MEMORYLINK_BLUETOOTH_FORGET_DAYS", "7"))
+
+
+def forget_old_bluetooth(db) -> None:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=BT_FORGET_DAYS)).isoformat()
+    db.execute(
+        "DELETE FROM bluetooth_devices WHERE last_seen < ? "
+        "AND (comment IS NULL OR comment = '')",
+        (cutoff,),
+    )
+    db.execute(
+        "DELETE FROM bluetooth_seen_by WHERE address NOT IN "
+        "(SELECT address FROM bluetooth_devices)"
+    )
+
+
+def reporting_frame_id(db, frame_id: str | None) -> str | None:
+    """The frame a Bluetooth report comes from (a frame account's own frame)."""
+    user = CURRENT_USER.get()
+    if user_role(user) == "frame":
+        row = db.execute("SELECT id FROM frame_state WHERE account = ?", (user,)).fetchone()
+        return row["id"] if row else None
+    if not frame_id:
+        return None
+    try:
+        return normalize_frame_id(frame_id)
+    except HTTPException:
+        return None
+
+
 @app.post("/api/bluetooth")
-def api_bluetooth_report(req: BluetoothReport):
-    """Upsert devices seen by the frame's Bluetooth scan."""
+def api_bluetooth_report(req: BluetoothReport, frame_id: str | None = None):
+    """Upsert devices seen by a frame's Bluetooth scan."""
     seen = now()
     count = 0
     with db_conn() as db:
+        source = reporting_frame_id(db, frame_id)
         for dev in req.devices:
             address = dev.address.strip().upper()
             if not address or len(address) > 64:
@@ -1264,17 +1310,67 @@ def api_bluetooth_report(req: BluetoothReport):
                 """,
                 (address, name, dev.rssi, seen, seen),
             )
+            if source:
+                db.execute(
+                    """
+                    INSERT INTO bluetooth_seen_by (address, frame_id, last_seen, seen_count)
+                    VALUES (?, ?, ?, 1)
+                    ON CONFLICT(address, frame_id) DO UPDATE SET
+                        last_seen = excluded.last_seen,
+                        seen_count = bluetooth_seen_by.seen_count + 1
+                    """,
+                    (address, source, seen),
+                )
             count += 1
+        forget_old_bluetooth(db)
     return {"ok": True, "count": count}
 
 
+def bluetooth_noise(row) -> bool:
+    """Unnamed or seen only once, and without a comment: hidden by default."""
+    if (row["comment"] or "").strip():
+        return False
+    return not row["name"] or (row["seen_count"] or 0) <= 1
+
+
 @app.get("/api/bluetooth")
-def api_bluetooth_list():
+def api_bluetooth_list(all: bool = False):
+    """Nearby devices, newest first; without [all], unnamed and one-off
+    devices without a comment are left out (and counted)."""
     with db_conn() as db:
+        forget_old_bluetooth(db)
         rows = db.execute(
             "SELECT * FROM bluetooth_devices ORDER BY last_seen DESC"
         ).fetchall()
-    return {"devices": [dict(r) for r in rows]}
+        names = {
+            r["id"]: r["name"] or r["id"]
+            for r in db.execute("SELECT id, name FROM frame_state").fetchall()
+        }
+        seen_by: dict[str, list[dict]] = {}
+        for r in db.execute(
+            "SELECT * FROM bluetooth_seen_by ORDER BY last_seen DESC"
+        ).fetchall():
+            seen_by.setdefault(r["address"], []).append({
+                "frame_id": r["frame_id"],
+                "frame_name": names.get(r["frame_id"], r["frame_id"]),
+                "last_seen": r["last_seen"],
+                "seen_count": r["seen_count"],
+            })
+    devices = []
+    hidden = 0
+    for row in rows:
+        if not all and bluetooth_noise(row):
+            hidden += 1
+            continue
+        device = dict(row)
+        device["seen_by"] = seen_by.get(row["address"], [])
+        devices.append(device)
+    return {
+        "devices": devices,
+        "hidden": hidden,
+        "total": len(rows),
+        "forget_days": BT_FORGET_DAYS,
+    }
 
 
 class BluetoothCommentRequest(BaseModel):

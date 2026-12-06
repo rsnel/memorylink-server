@@ -554,10 +554,15 @@
     <summary>Nearby Bluetooth devices</summary>
     <div class="body">
       <div class="row">
-        <span class="hint">Seen by the frame; add a note to remember whose it is.</span>
+        <span class="hint">Seen by the frames; add a note to remember whose it is.</span>
         <button id="btRefreshBtn" class="small" type="button">Refresh</button>
       </div>
+      <div class="row">
+        <label class="check"><input id="btShowAll" type="checkbox"> Also unnamed and one-off devices</label>
+        <span id="btHidden" class="hint"></span>
+      </div>
       <div id="btList" class="list"></div>
+      <div id="btForget" class="hint"></div>
     </div>
   </details>
 </aside>
@@ -1318,11 +1323,19 @@ function renderRecommendations(info) {
   el.hidden = !messages.length;
 }
 
-function renderBluetooth(devices) {
+function renderBluetooth(data) {
+  const devices = data.devices;
   const list = $("#btList");
   list.innerHTML = "";
+  $("#btHidden").textContent = data.hidden ? "(" + data.hidden + " hidden)" : "";
+  $("#btForget").textContent = data.forget_days
+    ? "Devices without a note are forgotten after " + data.forget_days +
+      " days unseen. Phones often change their address, so one phone can show up several times."
+    : "";
   if (!devices || !devices.length) {
-    list.innerHTML = '<div class="hint">No Bluetooth devices seen yet.</div>';
+    list.innerHTML = '<div class="hint">' + (data.hidden
+      ? "Only unnamed or one-off devices so far."
+      : "No Bluetooth devices seen yet.") + '</div>';
     return;
   }
   for (const dev of devices) {
@@ -1336,6 +1349,12 @@ function renderBluetooth(devices) {
     const seen = dev.last_seen ? new Date(dev.last_seen).toLocaleString() : "unknown";
     meta.textContent = dev.address + " · seen " + (dev.seen_count ?? 0) + "× · RSSI " +
       (dev.rssi ?? "?") + " · " + seen;
+    const by = document.createElement("div");
+    by.className = "bt-meta";
+    by.textContent = dev.seen_by && dev.seen_by.length
+      ? "Seen by " + dev.seen_by.map((s) =>
+          s.frame_name + " (" + new Date(s.last_seen).toLocaleString() + ")").join(", ")
+      : "";
     const input = document.createElement("input");
     input.type = "text";
     input.placeholder = "Owner / comment";
@@ -1346,18 +1365,22 @@ function renderBluetooth(devices) {
     input.addEventListener("blur", () => {
       if (input.value !== input.dataset.saved) saveBtComment(input);
     });
-    row.append(name, meta, input);
+    row.append(name, meta);
+    if (by.textContent) row.appendChild(by);
+    row.appendChild(input);
     list.appendChild(row);
   }
 }
 
 async function loadBluetooth() {
   try {
-    renderBluetooth((await api("/api/bluetooth")).devices);
+    renderBluetooth(await api("/api/bluetooth" + ($("#btShowAll").checked ? "?all=true" : "")));
   } catch (e) {
     toast("Could not load Bluetooth devices: " + e.message, "error");
   }
 }
+
+$("#btShowAll").addEventListener("change", loadBluetooth);
 
 async function saveBtComment(input) {
   const comment = input.value;
