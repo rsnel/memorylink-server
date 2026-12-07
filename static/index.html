@@ -468,7 +468,7 @@
         <label class="check"><input type="radio" name="displayMode" value="fill"> Zoomed in to fill the screen (edges cut off)</label>
         <label class="check"><input type="radio" name="displayMode" value="fit"> Whole photo, black border</label>
         <label class="check"><input type="radio" name="displayMode" value="blur"> Whole photo, blurred zoomed border</label>
-        <label class="check"><input type="radio" name="displayMode" value="pan"> Zoomed in to fill the screen, slowly panning across</label>
+        <label class="check" data-feature="panning"><input type="radio" name="displayMode" value="pan"> Zoomed in to fill the screen, slowly panning across</label>
       </div>
       <div data-feature="sleep">
       <label class="check"><input id="sleepScheduleOn" type="checkbox"> Sleep every night</label>
@@ -1894,6 +1894,8 @@ function setOrientationRadio(value) {
 }
 
 function setDisplayModeRadio(mode) {
+  // Frames without panning (e-ink) show a pan setting as what they do: fill.
+  if (mode === "pan" && !frameHas("panning")) mode = "fill";
   for (const input of document.querySelectorAll('input[name="displayMode"]')) {
     input.checked = input.value === mode;
   }
@@ -2327,6 +2329,8 @@ function applyFrameKind(kind) {
   document.querySelectorAll("[data-feature]").forEach((node) => {
     node.hidden = !frameHas(node.dataset.feature);
   });
+  const pan = document.querySelector('input[name="displayMode"][value="pan"]');
+  if (pan.checked && !frameHas("panning")) setDisplayModeRadio("fill");
   // E-ink frames redraw slowly: their interval has a higher minimum.
   const interval = $("#interval");
   if (kind && kind.interval_min) {

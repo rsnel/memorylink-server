@@ -104,7 +104,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 33
+SERVER_VERSION = 34
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -654,6 +654,8 @@ def frame_features(state) -> dict:
         "transitions": android,
         "bluetooth": android,
         "dithered_images": frame_display_type(state) == "eink",
+        # A slow pan needs a screen that redraws smoothly: not e-ink.
+        "panning": frame_display_type(state) != "eink",
     }
 
 
@@ -2477,6 +2479,8 @@ def api_set_display_mode(req: DisplayModeRequest, frame_id: str = FRAME_ID):
         raise HTTPException(status_code=400, detail="Unknown display mode")
     with db_conn() as db:
         state = ensure_frame(db, frame_id)
+        if mode == "pan" and not frame_features(state)["panning"]:
+            raise HTTPException(status_code=400, detail="Panning is not available on e-ink frames")
         # Keep the old flag in step for frame apps that only know about blur.
         db.execute(
             "UPDATE frame_state SET display_mode = ?, blur_background = ? WHERE id = ?",
