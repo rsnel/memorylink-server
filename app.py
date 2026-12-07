@@ -104,7 +104,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 32
+SERVER_VERSION = 33
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -2715,8 +2715,7 @@ def dithered_image(source: Path, width: int, height: int, mode: str, colors: lis
                 ImageFilter.GaussianBlur(max(width, height) / 40)
             )
         else:
-            # The 'black border' of LCD frames is paper white on e-ink.
-            canvas = Image.new("RGB", (width, height), "white")
+            canvas = Image.new("RGB", (width, height), "black")
         canvas.paste(fitted, ((width - fitted.width) // 2, (height - fitted.height) // 2))
         img = canvas
     palette = []
@@ -2752,7 +2751,8 @@ def api_frame_image(
     width, height = screen["width"], screen["height"]
     mode = display_mode(state)
     colors = kind["colors"]
-    key = hashlib.sha1(",".join(colors).encode()).hexdigest()[:10]
+    # v2: black borders in fit mode (were paper white), so old copies differ.
+    key = hashlib.sha1((",".join(colors) + "|v2").encode()).hexdigest()[:10]
     stem = Path(row["filename"]).stem
     path = DITHERED_DIR / f"{stem}_{width}x{height}_{mode}_{key}.png"
     if not path.is_file():
