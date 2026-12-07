@@ -38,6 +38,18 @@ update status are per frame.
   common formats (JPEG/PNG/WebP/GIF/BMP). The new photos are selected right
   after the upload so they can be tagged in one go. Files that are not images
   are skipped and named in the message.
+- **Versions** — the same picture in different shapes (say a portrait and a
+  landscape crop) can be one photo with several versions: tags, order, the
+  slideshow and deleting treat it as one photo, and every frame gets the
+  version whose aspect ratio is closest to its screen as it is held now
+  (e-ink frames get it dithered). When a frame is turned it reports its new
+  screen and gets the other version. Select photos you already have and press
+  **Make one photo (versions)** (the first in the gallery stays, the others
+  become its versions, with all their tags), or open **⧉ Versions** on a
+  photo to add a version, make one the main version (the one the gallery
+  shows when no frame shape decides), separate one into a photo of its own,
+  or delete it. Cards show the version the selected frame gets, with a
+  "2 versions" badge.
 - **Selecting** — click a photo to select it, Shift-click for a range, or use
   *Select all* / *Select untagged*. Esc deselects. A bar at the bottom then
   offers the actions for the selection:
@@ -112,7 +124,12 @@ and combined again like any other.
 | GET | `/api/images` | list images in gallery order (each carries its `tags`) |
 | POST | `/api/images` | upload (multipart, field `files`, multiple allowed; optional field `tags`, comma separated). New images also get the configured upload tags |
 | PUT | `/api/images/order` | `{image_ids: []}` → set gallery order (every image exactly once) |
-| DELETE | `/api/images/{id}` | delete an image |
+| DELETE | `/api/images/{id}` | delete an image (with all its versions) |
+| POST | `/api/images/{id}/variants` | upload other versions of a photo (multipart, field `files`) |
+| POST | `/api/images/merge-versions` | `{image_ids: []}` → one photo: the first keeps its place, the others become its versions (tags merged) |
+| POST | `/api/variants/{id}/main` | make a version the photo's main file |
+| POST | `/api/variants/{id}/separate` | make a version a photo of its own (same tags) |
+| DELETE | `/api/variants/{id}` | delete one version |
 | POST | `/api/images/delete` | `{image_ids: []}` → delete several images |
 | GET | `/api/tags` | list all tags with counts |
 | PUT | `/api/images/{id}/tags` | `{tags: []}` → replace an image's tags |

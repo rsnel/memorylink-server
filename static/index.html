@@ -200,6 +200,36 @@
     font-size: 11px; font-weight: 600;
     padding: 2px 8px; border-radius: 999px;
   }
+  .versions-badge {
+    position: absolute; bottom: 8px; left: 8px; z-index: 1;
+    background: rgba(0,0,0,.6); color: #fff; border: 1px solid rgba(255,255,255,.35);
+    font-size: 11px; padding: 2px 8px; border-radius: 999px; cursor: pointer;
+  }
+  .versions-badge:hover { border-color: #fff; }
+  /* ---- versions of a photo (dialog) ---- */
+  #versions {
+    position: fixed; inset: 0; z-index: 45;
+    background: rgba(0,0,0,.6); display: grid; place-items: center; padding: 18px;
+  }
+  #versions[hidden] { display: none; }
+  #versions .panel {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    width: min(860px, 100%); max-height: 100%; overflow-y: auto; padding: 0 18px 18px;
+  }
+  #versions .head {
+    position: sticky; top: 0; background: var(--panel); z-index: 1;
+    display: flex; align-items: center; gap: 12px; padding: 14px 0 10px;
+  }
+  #versions h2 { margin: 0; font-size: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .version-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); margin-top: 8px; }
+  .version { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; display: flex; flex-direction: column; }
+  .version .pic { height: 170px; background: #000; display: grid; place-items: center; }
+  .version .pic img { max-width: 100%; max-height: 170px; display: block; }
+  .version .info { padding: 7px 9px 2px; font-size: 12px; }
+  .version .info b { font-weight: 600; }
+  .version .gets { color: var(--ok); font-size: 12px; padding: 2px 9px 0; }
+  .version .row { padding: 8px 9px 9px; gap: 6px; margin-top: auto; flex-wrap: wrap; }
+  .version .row button { padding: 4px 8px; font-size: 12px; }
   .meta { padding: 9px 12px 4px; }
   .meta .name { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .meta .dims { font-size: 12px; color: var(--muted); margin-top: 1px; }
@@ -235,7 +265,7 @@
     padding: 2px 8px;
     font-size: 11px;
   }
-  .actions { display: flex; gap: 6px; padding: 8px 12px 12px; margin-top: auto; }
+  .actions { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px 12px; margin-top: auto; }
   .actions button { padding: 5px 8px; font-size: 12px; }
   .actions button[data-act=display] { flex: 1 1 auto; }
   .empty { grid-column: 1 / -1; text-align: center; color: var(--muted); padding: 60px 0; }
@@ -414,6 +444,7 @@
   <div class="row">
     <button id="combineBtn" type="button" title="Stack the selected photos into one 1080×1920 portrait">Combine into portrait</button>
     <button id="fitBtn" type="button" title="Crop one photo to fill the 1080×1920 frame">Crop to portrait</button>
+    <button id="mergeVersionsBtn" type="button" title="The selected photos are the same picture in different shapes: make them one photo, so every frame gets the shape that fits it best">Make one photo (versions)</button>
     <span class="spacer"></span>
     <button id="bulkDeleteBtn" class="danger" type="button">Delete</button>
   </div>
@@ -584,6 +615,21 @@
     <button id="closeTrashBtn" type="button">Close</button>
   </div>
   <div id="trashBody"></div>
+</div>
+
+<div id="versions" hidden>
+  <div class="panel" role="dialog" aria-modal="true" aria-labelledby="versionsTitle">
+    <div class="head">
+      <h2 id="versionsTitle">Versions</h2>
+      <span class="spacer"></span>
+      <label class="btn primary">Add version…<input id="versionInput" type="file" accept="image/*" multiple hidden></label>
+      <button id="closeVersionsBtn" type="button">Close</button>
+    </div>
+    <div class="hint">The same picture in different shapes (say a portrait and a landscape crop) is one photo: tags,
+      order and the slideshow treat it as one, and every frame gets the version whose shape is closest to its screen
+      as it is held now. The main version is the one the gallery shows when no frame shape decides.</div>
+    <div id="versionGrid" class="version-grid"></div>
+  </div>
 </div>
 
 <div id="dropZone" hidden>Drop photos to upload</div>
@@ -793,26 +839,61 @@ function renderTagManager(tags) {
 
 // ------------------------------------------------------------- gallery
 
+/** All versions of a photo: the main file first. */
+function versionsOf(img) {
+  return [{ id: null, url: img.url, thumb: img.thumb, width: img.width, height: img.height }]
+    .concat(img.variants || []);
+}
+
+/** The version a frame with this screen gets (same rule as the server's
+ *  best_file: closest aspect ratio on a log scale, main file on a tie). */
+function bestVersion(img, screen) {
+  const all = versionsOf(img);
+  if (all.length < 2 || !screen || !screen.width || !screen.height) return all[0];
+  const target = screen.width / screen.height;
+  const off = (v) => (v.width && v.height) ? Math.abs(Math.log((v.width / v.height) / target)) : Infinity;
+  let best = all[0], bestOff = off(all[0]);
+  for (const v of all.slice(1)) {
+    const d = off(v);
+    if (d < bestOff - 1e-9) { best = v; bestOff = d; }
+  }
+  return best;
+}
+
+function shapeName(w, h) {
+  if (!w || !h) return "";
+  const r = w / h;
+  if (Math.abs(Math.log(r)) < 0.06) return "square";
+  return r > 1 ? "landscape" : "portrait";
+}
+
 function cardHtml(img) {
   const tagHtml = img.tags.map((t) =>
     '<span class="tag">' + escapeHtml(t) +
     '<button class="tag-x" data-tag="' + escapeHtml(t) + '" title="Remove tag" type="button">×</button></span>'
   ).join("");
   const isShown = frameOnline && img.id === shownId;
-  const thumbVar = "--thumb:url('" + String(img.thumb).replace(/['"\\()\s]/g, (c) => "%" + c.charCodeAt(0).toString(16).padStart(2, "0")) + "')";
+  // With several versions the card shows the one this frame shape gets.
+  const shown = bestVersion(img, galleryScreen);
+  const nVersions = versionsOf(img).length;
+  const thumbVar = "--thumb:url('" + String(shown.thumb).replace(/['"\\()\s]/g, (c) => "%" + c.charCodeAt(0).toString(16).padStart(2, "0")) + "')";
   return '<div class="imgwrap" title="Click to select" style="' + escapeHtml(thumbVar) + '">' +
       (isShown ? '<span class="onframe-badge">On frame</span>' : "") +
       '<span class="mark">✓</span>' +
-      '<img src="' + img.thumb + '" loading="lazy" alt=""></div>' +
+      (nVersions > 1 ? '<button class="versions-badge" data-act="versions" type="button" title="This photo has ' +
+        nVersions + ' versions (shapes); each frame gets the one that fits it best">' + nVersions + " versions</button>" : "") +
+      '<img src="' + shown.thumb + '" loading="lazy" alt=""></div>' +
     '<div class="meta">' +
       '<div class="name" title="' + escapeHtml(img.name) + '">' + escapeHtml(img.name || "untitled") + "</div>" +
-      '<div class="dims">' + img.width + "×" + img.height + "</div>" +
+      '<div class="dims">' + shown.width + "×" + shown.height +
+        (nVersions > 1 ? " · " + (shown.id === null ? "main" : "other") + " version" : "") + "</div>" +
       '<div class="tags">' + tagHtml +
         '<button class="tag-add" type="button">+ tag</button>' +
       "</div>" +
     "</div>" +
     '<div class="actions">' +
       '<button data-act="display" type="button">Show on frame</button>' +
+      '<button data-act="versions" type="button" title="Versions: this picture in other shapes" aria-label="Versions">⧉</button>' +
       '<button data-act="delete" class="danger" type="button" title="Delete this photo">Delete</button>' +
     "</div>";
 }
@@ -880,6 +961,7 @@ function renderSelection() {
     [...tags].sort().map((t) => '<option value="' + escapeHtml(t) + '">' + escapeHtml(t) + "</option>").join("");
   sel.disabled = !tags.size;
   $("#fitBtn").disabled = n !== 1;
+  $("#mergeVersionsBtn").disabled = n < 2;
   $("#combineBtn").disabled = n > 12;
   $("#bulkDeleteBtn").textContent = "Delete " + plural(n, "photo");
 }
@@ -1775,10 +1857,12 @@ $("#gallery").addEventListener("click", async (e) => {
   const xBtn = e.target.closest(".tag-x");
   if (xBtn) { saveTags(id, img.tags.filter((t) => t !== xBtn.dataset.tag)); return; }
   if (e.target.closest(".tag-add")) { beginAddTag(id); return; }
+  if (e.target.closest(".versions-badge")) { openVersions(id); return; }
   if (e.target.closest(".imgwrap")) { toggleSelect(id, e.shiftKey); return; }
 
   const btn = e.target.closest("button[data-act]");
   if (!btn) return;
+  if (btn.dataset.act === "versions") { openVersions(id); return; }
   try {
     if (btn.dataset.act === "display") {
       await api(withFrame("/api/images/" + id + "/display"), { method: "POST" });
@@ -1915,6 +1999,8 @@ function setGalleryScreen(screen) {
   }
   document.body.classList.toggle("landscape-frame", isLandscape(galleryScreen));
   renderTurnButton();
+  // Cards of photos with several versions show the one this shape gets.
+  if (images.some((img) => img.variants && img.variants.length)) renderGallery();
 }
 
 /** Offer to follow the frame when it has been turned since the gallery was drawn. */
@@ -2256,7 +2342,7 @@ function renderTrash() {
       const meta = document.createElement("div");
       meta.className = "meta";
       const name = document.createElement("div");
-      name.textContent = d.name || "untitled";
+      name.textContent = (d.name || "untitled") + (d.versions > 1 ? " · " + d.versions + " versions" : "");
       name.title = d.name || "";
       const when = document.createElement("div");
       when.textContent = "Deleted " + new Date(d.deleted_at).toLocaleString([], { hourCycle: "h23" });
@@ -2326,6 +2412,133 @@ $("#openTrashBtn").addEventListener("click", async () => {
 $("#closeTrashBtn").addEventListener("click", () => { $("#trash").hidden = true; });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("#trash").hidden) $("#trash").hidden = true;
+});
+
+// ---- versions of a photo ----
+// The same picture in other shapes. Frames get the version closest to their
+// screen's shape; the dialog shows which frame gets which.
+let versionsImageId = null;
+
+function openVersions(id) {
+  versionsImageId = id;
+  renderVersions();
+  $("#versions").hidden = false;
+}
+
+function closeVersions() {
+  $("#versions").hidden = true;
+  versionsImageId = null;
+}
+
+function renderVersions() {
+  const img = images.find((i) => i.id === versionsImageId);
+  if (!img) { closeVersions(); return; }
+  $("#versionsTitle").textContent = "Versions of “" + (img.name || "untitled") + "”";
+  const all = versionsOf(img);
+  // Which frames (that reported their screen) get which version.
+  const gets = new Map();
+  for (const f of frames) {
+    if (!f.screen) continue;
+    const v = bestVersion(img, f.screen);
+    if (!gets.has(v.url)) gets.set(v.url, []);
+    gets.get(v.url).push(f.display_name + " (" + shapeName(f.screen.width, f.screen.height) + ")");
+  }
+  $("#versionGrid").innerHTML = all.map((v) => {
+    const main = v.id === null;
+    const frameList = gets.get(v.url) || [];
+    return '<div class="version">' +
+      '<a class="pic" href="' + v.url + '" target="_blank" rel="noopener" title="Open full size">' +
+        '<img src="' + v.thumb + '" alt=""></a>' +
+      '<div class="info"><b>' + (main ? "Main version" : "Version") + "</b> · " + v.width + "×" + v.height +
+        " · " + shapeName(v.width, v.height) + "</div>" +
+      (frameList.length ? '<div class="gets">Shown on: ' + escapeHtml(frameList.join(", ")) + "</div>" : "") +
+      '<div class="row">' +
+        (main ? "" :
+          '<button data-vact="main" data-vid="' + v.id + '" type="button" title="Show this version in the gallery; frames get it when no other fits better">Make main</button>' +
+          '<button data-vact="separate" data-vid="' + v.id + '" type="button" title="Make this version a photo of its own">Separate</button>' +
+          '<button data-vact="delete" data-vid="' + v.id + '" class="danger" type="button">Delete</button>') +
+      "</div></div>";
+  }).join("") + (all.length < 2
+    ? '<div class="hint" style="grid-column:1/-1">This photo has one version. Add the same picture in another shape with ' +
+      "“Add version…”, or select photos you already have in the gallery and press “Make one photo (versions)”.</div>"
+    : "");
+}
+
+/** Put a photo returned by the server back in the list, and redraw. */
+function replaceImage(updated) {
+  const i = images.findIndex((x) => x.id === updated.id);
+  if (i >= 0) images[i] = updated;
+  renderAll();
+  if (versionsImageId === updated.id) renderVersions();
+}
+
+$("#versionGrid").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-vact]");
+  if (!btn) return;
+  const vid = btn.dataset.vid;
+  try {
+    if (btn.dataset.vact === "main") {
+      const data = await api("/api/variants/" + vid + "/main", { method: "POST" });
+      replaceImage(data.image);
+      toast("Main version changed", "ok");
+    } else if (btn.dataset.vact === "separate") {
+      const data = await api("/api/variants/" + vid + "/separate", { method: "POST" });
+      images.push(data.new_image);
+      replaceImage(data.image);
+      toast("That version is now a photo of its own (at the end of the gallery)", "ok");
+    } else if (btn.dataset.vact === "delete") {
+      if (!confirm("Delete this version? The photo's other versions stay.")) return;
+      const data = await api("/api/variants/" + vid, { method: "DELETE" });
+      if (data.image) replaceImage(data.image);
+      toast("Version deleted", "ok");
+    }
+    await syncVersion();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+
+$("#versionInput").addEventListener("change", async (e) => {
+  const files = [...e.target.files];
+  e.target.value = "";
+  if (!files.length || versionsImageId === null) return;
+  const form = new FormData();
+  files.forEach((f) => form.append("files", f));
+  try {
+    const data = await api("/api/images/" + versionsImageId + "/variants", { method: "POST", body: form });
+    replaceImage(data.image);
+    await syncVersion();
+    toast(plural(files.length - data.skipped.length, "version") + " added" +
+      (data.skipped.length ? "; could not read " + data.skipped.join(", ") : ""), "ok");
+  } catch (err) {
+    toast("Could not add the version: " + err.message, "error");
+  }
+});
+
+$("#closeVersionsBtn").addEventListener("click", closeVersions);
+$("#versions").addEventListener("click", (e) => { if (e.target.id === "versions") closeVersions(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("#versions").hidden) closeVersions();
+});
+
+$("#mergeVersionsBtn").addEventListener("click", async () => {
+  // In gallery order: the first selected photo stays, the others become its versions.
+  const ids = images.map((img) => img.id).filter((id) => selected.has(id));
+  if (ids.length < 2) return;
+  const first = images.find((img) => img.id === ids[0]);
+  if (!confirm("Make these " + ids.length + " photos one photo with " + ids.length + " versions?\n\n" +
+      "“" + (first.name || "untitled") + "” keeps its place; the others become its versions (with all their tags). " +
+      "Each frame then gets the version whose shape fits it best. Use Versions → Separate to undo.")) return;
+  try {
+    const data = await sendJson("/api/images/merge-versions", "POST", { image_ids: ids });
+    images = images.filter((img) => !data.merged.includes(img.id));
+    selectOnly([data.image.id]);
+    replaceImage(data.image);
+    await syncVersion();
+    toast("One photo with " + ids.length + " versions", "ok");
+  } catch (err) {
+    toast("Could not combine them: " + err.message, "error");
+  }
 });
 
 // ---- frame types ----
