@@ -130,6 +130,7 @@ and combined again like any other.
 | POST | `/api/variants/{id}/main` | make a version the photo's main file |
 | POST | `/api/variants/{id}/separate` | make a version a photo of its own (same tags) |
 | DELETE | `/api/variants/{id}` | delete one version |
+| PUT | `/api/frame/border` | `{color: "#rrggbb"}` → colour around a whole photo ("Whole photo, with a border"), per frame |
 | POST | `/api/images/delete` | `{image_ids: []}` → delete several images |
 | GET | `/api/tags` | list all tags with counts |
 | PUT | `/api/images/{id}/tags` | `{tags: []}` → replace an image's tags |

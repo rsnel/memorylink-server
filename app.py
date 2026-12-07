@@ -105,7 +105,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 37
+SERVER_VERSION = 38
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -507,6 +507,9 @@ def init_db() -> None:
             db.execute("ALTER TABLE frame_state ADD COLUMN transitions TEXT NOT NULL DEFAULT '[]'")
         if "display_mode" not in cols:
             db.execute("ALTER TABLE frame_state ADD COLUMN display_mode TEXT NOT NULL DEFAULT ''")
+        if "border_color" not in cols:
+            # Colour around a whole photo in "fit" mode (#rrggbb).
+            db.execute("ALTER TABLE frame_state ADD COLUMN border_color TEXT NOT NULL DEFAULT '#000000'")
         if "orientation_lock" not in cols:
             db.execute("ALTER TABLE frame_state ADD COLUMN orientation_lock TEXT NOT NULL DEFAULT 'auto'")
         for column, ddl in (
@@ -2783,6 +2786,42 @@ def display_mode(state) -> str:
 current_display_mode = display_mode
 
 
+def normalize_color(value: str | None) -> str | None:
+    """#rrggbb (lower case) from "#rgb", "#rrggbb" or without the #; None if
+    it isn't a colour."""
+    text = (value or "").strip().lstrip("#").lower()
+    if re.fullmatch(r"[0-9a-f]{3}", text):
+        text = "".join(c * 2 for c in text)
+    if not re.fullmatch(r"[0-9a-f]{6}", text):
+        return None
+    return "#" + text
+
+
+def border_color(state) -> str:
+    """The colour around a whole photo in "fit" mode."""
+    value = state["border_color"] if "border_color" in state.keys() else None
+    return normalize_color(value) or "#000000"
+
+
+class BorderColorRequest(BaseModel):
+    color: str
+
+
+@app.put("/api/frame/border")
+def api_set_border_color(req: BorderColorRequest, frame_id: str = FRAME_ID):
+    """Colour of the border around a whole photo ("fit" mode): #rrggbb."""
+    color = normalize_color(req.color)
+    if color is None:
+        raise HTTPException(status_code=400, detail="Not a colour: use #rrggbb")
+    with db_conn() as db:
+        state = ensure_frame(db, frame_id)
+        if border_color(state) != color:
+            db.execute("UPDATE frame_state SET border_color = ? WHERE id = ?", (color, state["id"]))
+            # The frame picks it up with its state.
+            bump_version(db, state["id"])
+    return {"ok": True, "border_color": color}
+
+
 @app.put("/api/frame/blur")
 def api_set_blur(req: BlurRequest, frame_id: str = FRAME_ID):
     """Older API: on/off for the blurred border. Prefer /api/frame/display."""
@@ -3020,6 +3059,7 @@ def build_frame_state(frame_id: str = FRAME_ID) -> dict:
         "show_clock": bool(state["show_clock"]),
         "blur_background": display_mode(state) == "blur",
         "display_mode": display_mode(state),
+        "border_color": border_color(state),
         "orientation": orientation_lock(state),
         "screen": screen_dict(state),
         "sleep": sleep_dict(state),
@@ -3049,7 +3089,8 @@ def forget_dithered(filename: str) -> None:
         path.unlink(missing_ok=True)
 
 
-def dithered_image(source: Path, width: int, height: int, mode: str, colors: list[str]) -> Image.Image:
+def dithered_image(source: Path, width: int, height: int, mode: str, colors: list[str],
+                   border: str = "#000000") -> Image.Image:
     """The photo at the panel's size (as the display mode asks) in the
     panel's colours, Floyd-Steinberg dithered."""
     with Image.open(source) as opened:
@@ -3063,7 +3104,7 @@ def dithered_image(source: Path, width: int, height: int, mode: str, colors: lis
                 ImageFilter.GaussianBlur(max(width, height) / 40)
             )
         else:
-            canvas = Image.new("RGB", (width, height), "black")
+            canvas = Image.new("RGB", (width, height), border)
         canvas.paste(fitted, ((width - fitted.width) // 2, (height - fitted.height) // 2))
         img = canvas
     palette = []
@@ -3107,10 +3148,13 @@ def api_frame_image(
     # v2: black borders in fit mode (were paper white), so old copies differ.
     key = hashlib.sha1((",".join(colors) + "|v2").encode()).hexdigest()[:10]
     stem = Path(filename).stem
-    path = DITHERED_DIR / f"{stem}_{width}x{height}_{mode}_{key}.png"
+    border = border_color(state)
+    # The border colour is part of a "fit" picture, so of its name.
+    mode_part = f"fit{border[1:]}" if mode == "fit" else mode
+    path = DITHERED_DIR / f"{stem}_{width}x{height}_{mode_part}_{key}.png"
     if not path.is_file():
         DITHERED_DIR.mkdir(parents=True, exist_ok=True)
-        image = dithered_image(DATA_DIR / filename, width, height, mode, colors)
+        image = dithered_image(DATA_DIR / filename, width, height, mode, colors, border)
         tmp = path.with_suffix(".part")
         image.save(tmp, "PNG", optimize=True)
         tmp.replace(path)

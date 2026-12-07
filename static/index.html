@@ -360,6 +360,10 @@
   .bt-row .bt-name { font-weight: 500; }
   .bt-row .bt-meta { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .list { display: flex; flex-direction: column; gap: 6px; }
+  .border-row { margin: -2px 0 2px 26px; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 13px; color: var(--muted); }
+  .border-row select { width: auto; }
+  .border-row input[type=color] { width: 34px; height: 28px; padding: 0 2px; border-radius: 6px; cursor: pointer; }
+  #drawer .body .border-row #borderHex { width: 90px; flex: 0 0 auto; font-family: ui-monospace, monospace; }
 
   /* ---- drop target ---- */
   #dropZone {
@@ -497,7 +501,13 @@
       <div>Photos that don't have the shape of the screen</div>
       <div id="displayModes" class="list" role="radiogroup" aria-label="How photos fill the screen">
         <label class="check"><input type="radio" name="displayMode" value="fill"> Zoomed in to fill the screen (edges cut off)</label>
-        <label class="check"><input type="radio" name="displayMode" value="fit"> Whole photo, black border</label>
+        <label class="check"><input type="radio" name="displayMode" value="fit"> Whole photo, with a border</label>
+        <div id="borderColorRow" class="row border-row">
+          <span>Border colour</span>
+          <select id="borderPreset" aria-label="Border colour"></select>
+          <input id="borderPicker" type="color" value="#000000" aria-label="Pick a border colour">
+          <input id="borderHex" type="text" maxlength="7" placeholder="#rrggbb" autocomplete="off" spellcheck="false" aria-label="Border colour as #rrggbb">
+        </div>
         <label class="check"><input type="radio" name="displayMode" value="blur"> Whole photo, blurred zoomed border</label>
         <label class="check" data-feature="panning"><input type="radio" name="displayMode" value="pan"> Zoomed in to fill the screen, slowly panning across</label>
       </div>
@@ -571,7 +581,6 @@
       <div class="hint">The token is stored on the server with mode 600.</div>
       <div class="row">
         <button id="restartFrameBtn" type="button">Restart frame</button>
-        <button id="restartServerBtn" type="button" class="danger" hidden>Restart server</button>
       </div>
     </div>
   </details>
@@ -586,6 +595,17 @@
         <span id="trashCount" class="hint"></span>
         <span class="spacer"></span>
         <button id="openTrashBtn" type="button">Show deleted photos</button>
+      </div>
+    </div>
+  </details>
+
+  <details id="serverSection">
+    <summary>Server</summary>
+    <div class="body">
+      <div id="serverInfo" class="muted"></div>
+      <div class="row">
+        <button id="restartServerBtn" type="button" class="danger" hidden>Restart server</button>
+        <span class="hint">Restarts the MemoryLink server (all frames reconnect by themselves).</span>
       </div>
     </div>
   </details>
@@ -1306,6 +1326,8 @@ async function loadFrameState() {
     updateFrameStatus();
     $("#showClock").checked = !!data.show_clock;
     setDisplayModeRadio(data.display_mode || (data.blur_background ? "blur" : "fit"));
+    setBorderColor(data.border_color || "#000000");
+    lastSavedBorder = borderColor;
     setOrientationRadio(data.orientation || "auto");
     frameAsleep = data.asleep ?? null;
     renderSleepSchedule(data.sleep);
@@ -1471,8 +1493,9 @@ function renderRecommendations(info) {
     $("#versionInfo").textContent =
       (info.frame_version_code
         ? "Frame app " + (info.frame_version_name || "?") + " (build " + info.frame_version_code + ")"
-        : "The frame has not reported its version yet") +
-      " · server version " + info.server_version;
+        : "The frame has not reported its version yet");
+    $("#serverInfo").textContent = "Server version " + info.server_version +
+      (info.server_behind ? " (newer files installed: restart to use them)" : "");
   }
   const messages = [];
   let showRestart = false;
@@ -2081,6 +2104,69 @@ $("#orientationModes").addEventListener("change", async (e) => {
     loadFrameState();
   }
 });
+
+// Border colour around a whole photo ("fit" mode). Presets first; more can be
+// added here. Anything else is "Custom" with its hex code.
+const BORDER_PRESETS = [
+  ["Black", "#000000"],
+  ["White", "#ffffff"],
+];
+let borderColor = "#000000";
+
+$("#borderPreset").innerHTML = BORDER_PRESETS.map(([name, hex]) =>
+  '<option value="' + hex + '">' + name + "</option>").join("") +
+  '<option value="custom">Custom…</option>';
+
+function normalizeHex(text) {
+  let t = String(text || "").trim().replace(/^#/, "").toLowerCase();
+  if (/^[0-9a-f]{3}$/.test(t)) t = t.split("").map((c) => c + c).join("");
+  return /^[0-9a-f]{6}$/.test(t) ? "#" + t : null;
+}
+
+function setBorderColor(hex, keepCustom) {
+  borderColor = normalizeHex(hex) || "#000000";
+  const preset = BORDER_PRESETS.find(([, h]) => h === borderColor);
+  $("#borderPreset").value = preset && !keepCustom ? borderColor : "custom";
+  $("#borderPicker").value = borderColor;
+  $("#borderHex").value = borderColor;
+  $("#borderHex").hidden = $("#borderPreset").value !== "custom";
+  $("#borderPicker").hidden = $("#borderPreset").value !== "custom";
+}
+
+async function saveBorderColor(hex, keepCustom) {
+  const color = normalizeHex(hex);
+  if (!color) { toast("Not a colour: use #rrggbb, e.g. #336699", "error"); setBorderColor(borderColor); return; }
+  if (!currentFrameId) { toast("No frame selected", "error"); return; }
+  setBorderColor(color, keepCustom);
+  if (color === lastSavedBorder) return;
+  try {
+    const data = await sendJson(withFrame("/api/frame/border"), "PUT", { color: color });
+    lastSavedBorder = data.border_color;
+    await syncVersion();
+    const fit = document.querySelector('input[name="displayMode"][value="fit"]');
+    toast("Border colour " + data.border_color + (fit.checked ? "" : " (used with “Whole photo, with a border”)"), "ok");
+  } catch (err) {
+    toast("Could not change the border colour: " + err.message, "error");
+    loadFrameState();
+  }
+}
+let lastSavedBorder = null;
+
+$("#borderPreset").addEventListener("change", (e) => {
+  if (e.target.value === "custom") {
+    $("#borderHex").hidden = false;
+    $("#borderPicker").hidden = false;
+    $("#borderHex").focus();
+    $("#borderHex").select();
+    return;
+  }
+  saveBorderColor(e.target.value);
+});
+$("#borderPicker").addEventListener("change", (e) => saveBorderColor(e.target.value, true));
+$("#borderHex").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); saveBorderColor(e.target.value, true); }
+});
+$("#borderHex").addEventListener("change", (e) => saveBorderColor(e.target.value, true));
 
 $("#displayModes").addEventListener("change", async (e) => {
   const input = e.target.closest('input[name="displayMode"]');
