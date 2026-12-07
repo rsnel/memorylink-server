@@ -973,8 +973,27 @@ async function loadFrames() {
   }
 }
 
+// Tag choices not yet sent to a frame (no Start slideshow yet), kept per
+// frame while this page is open, so switching frames doesn't lose them.
+const filterDrafts = new Map();
+let frameLoadToken = 0;  // only the newest frame-state request may apply
+
+function filterIsDraft() {
+  return !!frame && (!sameSet(includeTags, frame.tags) || !sameSet(excludeTags, frame.exclude_tags) ||
+    (includeTags.size > 1 && matchAll !== frame.match_all));
+}
+
 async function switchFrame(id) {
   if (!id || id === currentFrameId) return;
+  if (currentFrameId) {
+    if (filterIsDraft()) {
+      filterDrafts.set(currentFrameId, {
+        include: [...includeTags], exclude: [...excludeTags], matchAll: matchAll,
+      });
+    } else {
+      filterDrafts.delete(currentFrameId);
+    }
+  }
   currentFrameId = id;
   storeFrame(id);
   frame = null;
@@ -1177,8 +1196,12 @@ async function loadFrameState() {
     renderSlideshowNote();
     return;
   }
+  const token = ++frameLoadToken;
+  const id = currentFrameId;
   try {
     const data = await api(withFrame("/api/frame/current"));
+    // Another frame was picked meanwhile: this answer is for the old one.
+    if (token !== frameLoadToken || id !== currentFrameId) return;
     applyFrameInfo(data);
     applyFrameKind(data.kind);
     stateVersion = data.version;
@@ -1187,6 +1210,12 @@ async function loadFrameState() {
     includeTags = new Set(frame.tags);
     excludeTags = new Set(frame.exclude_tags);
     matchAll = frame.match_all;
+    const draft = filterDrafts.get(id);
+    if (draft) {
+      includeTags = new Set(draft.include);
+      excludeTags = new Set(draft.exclude);
+      matchAll = draft.matchAll;
+    }
     shownId = data.shown_image_id ?? null;
     frameOnline = !!data.online;
     frameCheckinAt = data.checkin_at || null;
@@ -1202,6 +1231,7 @@ async function loadFrameState() {
     renderTransitionPanel(new Set(data.transitions || []));
     renderAll();
   } catch (e) {
+    if (token !== frameLoadToken) return;
     toast("Could not read the frame state: " + e.message, "error");
   }
 }
@@ -1210,8 +1240,11 @@ const busyEditing = () => draggedCard || document.querySelector(".tag-input");
 
 async function refreshStatus() {
   if (!currentFrameId) return;
+  const id = currentFrameId, token = frameLoadToken;
   let data;
   try { data = await api(withFrame("/api/frame/status")); } catch (e) { return; }
+  // Another frame was picked meanwhile (or is loading): not for this page.
+  if (id !== currentFrameId || token !== frameLoadToken || !frame) return;
   applyFrameInfo(data);
   if (data.kind) applyFrameKind(data.kind);
   const next = data.shown_image_id ?? null;
@@ -1277,7 +1310,11 @@ async function loadImages(quiet) {
 /** Remember the version our own change produced, so it is not seen as foreign. */
 async function syncVersion() {
   if (!currentFrameId) return;
-  try { stateVersion = (await api(withFrame("/api/frame/status"))).version; } catch (e) { /* next poll */ }
+  const id = currentFrameId;
+  try {
+    const version = (await api(withFrame("/api/frame/status"))).version;
+    if (id === currentFrameId) stateVersion = version;
+  } catch (e) { /* next poll */ }
 }
 
 // ------------------------------------------------------------ settings
@@ -1559,6 +1596,7 @@ $("#slideshowBtn").addEventListener("click", async () => {
       random: $("#randomOrder").checked,
     });
     $("#interval").value = data.interval_seconds;
+    filterDrafts.delete(currentFrameId);
     frame = Object.assign(frame || {}, {
       mode: "slideshow", current_image_id: null,
       tags: data.tags, exclude_tags: data.exclude_tags, match_all: data.match_all,
