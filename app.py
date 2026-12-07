@@ -20,6 +20,7 @@ import contextvars
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -104,7 +105,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 36
+SERVER_VERSION = 37
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -368,6 +369,25 @@ def init_db() -> None:
             )
             """
         )
+        # Other versions of a photo: the same picture in another shape (say a
+        # portrait and a landscape crop). The photo is one photo (tags, order,
+        # deletion); each frame gets the version that fits its screen best.
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS image_variants (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                image_id INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+                filename TEXT NOT NULL,
+                width INTEGER,
+                height INTEGER,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        db.execute("CREATE INDEX IF NOT EXISTS image_variants_image ON image_variants(image_id)")
+        del_cols = {r["name"] for r in db.execute("PRAGMA table_info(deleted_images)").fetchall()}
+        if "variants" not in del_cols:
+            db.execute("ALTER TABLE deleted_images ADD COLUMN variants TEXT NOT NULL DEFAULT '[]'")
         db.execute(
             """
             CREATE TABLE IF NOT EXISTS tags (
@@ -935,9 +955,57 @@ def all_tags(db) -> list[dict]:
     return [{"name": r["name"], "count": r["count"]} for r in rows]
 
 
-def image_dict(db, row, tags: list[str] | None = None) -> dict:
+def variants_by_image(db) -> dict[int, list[sqlite3.Row]]:
+    """The other versions of every photo, in one query (oldest first)."""
+    result: dict[int, list[sqlite3.Row]] = {}
+    for r in db.execute("SELECT * FROM image_variants ORDER BY id").fetchall():
+        result.setdefault(r["image_id"], []).append(r)
+    return result
+
+
+def image_variants(db, image_id: int) -> list[sqlite3.Row]:
+    return db.execute(
+        "SELECT * FROM image_variants WHERE image_id = ? ORDER BY id", (image_id,)
+    ).fetchall()
+
+
+def variant_dict(v) -> dict:
+    return {
+        "id": v["id"],
+        "url": f"/images/{v['filename']}",
+        "thumb": f"/thumbs/{v['filename']}",
+        "width": v["width"],
+        "height": v["height"],
+    }
+
+
+def best_file(row, variants, screen: dict | None) -> tuple[str, int | None]:
+    """(filename, variant id or None for the main file) of the version of a
+    photo whose shape is closest to the screen's. Shapes are compared as
+    aspect ratios on a log scale (so 3:2 vs 2:3 is as far off as 2:3 vs
+    3:2); on a tie, or without a screen, the main file."""
+    best = (row["filename"], None)
+    if not variants or not screen or not screen.get("width") or not screen.get("height"):
+        return best
+
+    def off(w, h) -> float:
+        if not w or not h:
+            return float("inf")
+        return abs(math.log((w / h) / (screen["width"] / screen["height"])))
+
+    best_off = off(row["width"], row["height"])
+    for v in variants:
+        d = off(v["width"], v["height"])
+        if d < best_off - 1e-9:
+            best, best_off = (v["filename"], v["id"]), d
+    return best
+
+
+def image_dict(db, row, tags: list[str] | None = None, variants=None) -> dict:
     if tags is None:
         tags = image_tags(db, row["id"])
+    if variants is None:
+        variants = image_variants(db, row["id"])
     return {
         "id": row["id"],
         "url": f"/images/{row['filename']}",
@@ -947,6 +1015,8 @@ def image_dict(db, row, tags: list[str] | None = None) -> dict:
         "height": row["height"],
         "created_at": row["created_at"],
         "tags": tags,
+        # Other versions (shapes) of this photo; frames get the best fit.
+        "variants": [variant_dict(v) for v in variants],
     }
 
 
@@ -1076,6 +1146,7 @@ def list_images(
         "SELECT * FROM images ORDER BY position IS NULL, position, id DESC"
     ).fetchall()
     tag_map = tags_by_image(db)
+    variant_map = variants_by_image(db)
     result = []
     for row in rows:
         tags = tag_map.get(row["id"], [])
@@ -1087,7 +1158,7 @@ def list_images(
                 continue
         if exclude_tags and any(t in tags for t in exclude_tags):
             continue
-        result.append(image_dict(db, row, tags))
+        result.append(image_dict(db, row, tags, variant_map.get(row["id"], [])))
     return result
 
 
@@ -2003,14 +2074,29 @@ def api_cancel_update(frame_id: str = FRAME_ID, all_frames: bool = False):
     return {"ok": True, "update": update}
 
 
+def discard_files(filename: str) -> None:
+    """Remove a stored picture file with its thumbnail and cached copies."""
+    for path in (DATA_DIR / filename, THUMBS_DIR / filename, SCALED_DIR / filename):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    forget_dithered(filename)
+
+
 def delete_images(ids: list[int]) -> int:
-    """Delete images and their files; unknown ids are ignored."""
+    """Delete images (with all their versions) and their files; unknown ids
+    are ignored."""
     filenames = []
+    count = 0
     with db_conn() as db:
         for image_id in ids:
             row = db.execute("SELECT * FROM images WHERE id = ?", (image_id,)).fetchone()
             if row is None:
                 continue
+            count += 1
+            filenames += [v["filename"] for v in image_variants(db, image_id)]
+            db.execute("DELETE FROM image_variants WHERE image_id = ?", (image_id,))
             db.execute("DELETE FROM image_tags WHERE image_id = ?", (image_id,))
             db.execute("DELETE FROM images WHERE id = ?", (image_id,))
             db.execute(
@@ -2029,13 +2115,8 @@ def delete_images(ids: list[int]) -> int:
             bump_all_frames(db)
 
     for filename in filenames:
-        for path in (DATA_DIR / filename, THUMBS_DIR / filename, SCALED_DIR / filename):
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        forget_dithered(filename)
-    return len(filenames)
+        discard_files(filename)
+    return count
 
 
 @app.delete("/api/images/{image_id}")
@@ -2059,6 +2140,7 @@ def user_folder(user: str) -> str:
 
 def forget_image(db, image_id: int) -> None:
     """Remove an image from the library (database only)."""
+    db.execute("DELETE FROM image_variants WHERE image_id = ?", (image_id,))
     db.execute("DELETE FROM image_tags WHERE image_id = ?", (image_id,))
     db.execute("DELETE FROM images WHERE id = ?", (image_id,))
     db.execute(
@@ -2093,13 +2175,27 @@ def move_to_deleted(image_id: int, user: str) -> None:
         except OSError:
             pass
         (SCALED_DIR / filename).unlink(missing_ok=True)
+        forget_dithered(filename)
+        # The photo's other versions go along.
+        kept_variants = []
+        for v in image_variants(db, image_id):
+            if (DATA_DIR / v["filename"]).is_file():
+                os.replace(DATA_DIR / v["filename"], target / v["filename"])
+            try:
+                os.replace(THUMBS_DIR / v["filename"], target / "thumbs" / v["filename"])
+            except OSError:
+                pass
+            (SCALED_DIR / v["filename"]).unlink(missing_ok=True)
+            forget_dithered(v["filename"])
+            kept_variants.append({"filename": v["filename"], "width": v["width"], "height": v["height"]})
         db.execute(
             "INSERT OR REPLACE INTO deleted_images (id, filename, original_name, width, "
-            "height, position, created_at, tags, deleted_by, folder, deleted_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "height, position, created_at, tags, deleted_by, folder, deleted_at, variants) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 row["id"], filename, row["original_name"], row["width"], row["height"],
                 row["position"], row["created_at"], json.dumps(tags), user, folder, now(),
+                json.dumps(kept_variants),
             ),
         )
         forget_image(db, image_id)
@@ -2137,6 +2233,7 @@ def api_deleted_list():
                 "deleted_at": row["deleted_at"],
                 "deleted_by": row["deleted_by"],
                 "tags": json.loads(row["tags"] or "[]"),
+                "versions": 1 + len(json.loads(row["variants"] or "[]")),
                 "url": f"/api/deleted/{row['id']}/image",
                 "thumb": f"/api/deleted/{row['id']}/thumb",
             }
@@ -2198,6 +2295,23 @@ def api_deleted_restore(deleted_id: int):
         tags = json.loads(row["tags"] or "[]")
         if tags:
             add_image_tags(db, cur.lastrowid, tags)
+        folder = DELETED_DIR / user_folder(row["folder"])
+        for v in json.loads(row["variants"] or "[]"):
+            name = v["filename"]
+            if not (folder / name).is_file():
+                continue
+            if (DATA_DIR / name).exists():
+                name = uuid.uuid4().hex + Path(name).suffix
+            os.replace(folder / v["filename"], DATA_DIR / name)
+            try:
+                os.replace(folder / "thumbs" / v["filename"], THUMBS_DIR / name)
+            except OSError:
+                pass
+            db.execute(
+                "INSERT INTO image_variants (image_id, filename, width, height, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (cur.lastrowid, name, v.get("width"), v.get("height"), now()),
+            )
         db.execute("DELETE FROM deleted_images WHERE id = ?", (deleted_id,))
         bump_all_frames(db)
         image = db.execute("SELECT * FROM images WHERE id = ?", (cur.lastrowid,)).fetchone()
@@ -2219,6 +2333,11 @@ def api_deleted_purge(deleted_id: int):
         row = deleted_row(db, deleted_id)
         for path in (deleted_file(row), deleted_file(row, thumb=True)):
             path.unlink(missing_ok=True)
+        folder = DELETED_DIR / user_folder(row["folder"])
+        for v in json.loads(row["variants"] or "[]"):
+            name = Path(v["filename"]).name
+            (folder / name).unlink(missing_ok=True)
+            (folder / "thumbs" / name).unlink(missing_ok=True)
         db.execute("DELETE FROM deleted_images WHERE id = ?", (deleted_id,))
     return {"ok": True}
 
@@ -2231,6 +2350,162 @@ class BulkDeleteRequest(BaseModel):
 def api_bulk_delete(req: BulkDeleteRequest):
     """Delete several images at once."""
     return {"ok": True, "deleted": delete_images(list(dict.fromkeys(req.image_ids)))}
+
+
+# ---- versions of a photo ---------------------------------------------------
+#
+# A photo can have other versions: the same picture in another shape (a
+# portrait and a landscape crop, say). It stays one photo (tags, order,
+# slideshow, deletion); each frame gets the version closest to its screen's
+# shape (best_file). The main file is the one the gallery shows.
+
+def image_row(db, image_id: int) -> sqlite3.Row:
+    row = db.execute("SELECT * FROM images WHERE id = ?", (image_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Image not found")
+    return row
+
+
+def variant_row(db, variant_id: int) -> sqlite3.Row:
+    row = db.execute("SELECT * FROM image_variants WHERE id = ?", (variant_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Version not found")
+    return row
+
+
+@app.post("/api/images/{image_id}/variants")
+async def api_add_variants(image_id: int, files: list[UploadFile] = File(...)):
+    """Add other versions (shapes) of a photo."""
+    with db_conn() as db:
+        image_row(db, image_id)
+    stored = []
+    skipped = []
+    for uf in files:
+        data = await uf.read()
+        if not data:
+            continue
+        try:
+            stored.append(normalize_and_save(data))
+        except HTTPException:
+            skipped.append(uf.filename or "unnamed file")
+    if not stored:
+        raise HTTPException(status_code=400, detail="No readable images uploaded")
+    with db_conn() as db:
+        row = db.execute("SELECT * FROM images WHERE id = ?", (image_id,)).fetchone()
+        if row is not None:
+            for filename, width, height in stored:
+                db.execute(
+                    "INSERT INTO image_variants (image_id, filename, width, height, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (image_id, filename, width, height, now()),
+                )
+            bump_all_frames(db)
+            image = image_dict(db, row)
+    if row is None:  # deleted meanwhile
+        for filename, _, _ in stored:
+            discard_files(filename)
+        raise HTTPException(status_code=404, detail="Image not found")
+    return {"ok": True, "image": image, "skipped": skipped}
+
+
+class MergeVersionsRequest(BaseModel):
+    image_ids: list[int]  # the first one stays; the others become its versions
+
+
+@app.post("/api/images/merge-versions")
+def api_merge_versions(req: MergeVersionsRequest):
+    """Make several photos (the same picture in different shapes) one photo:
+    the first keeps its place and gets the others as versions, with all
+    their tags."""
+    ids = list(dict.fromkeys(req.image_ids))
+    if len(ids) < 2:
+        raise HTTPException(status_code=400, detail="Select at least two photos")
+    with db_conn() as db:
+        rows = [image_row(db, i) for i in ids]
+        main = rows[0]
+        tags: list[str] = []
+        for r in rows:
+            for t in image_tags(db, r["id"]):
+                if t not in tags:
+                    tags.append(t)
+        for r in rows[1:]:
+            db.execute(
+                "INSERT INTO image_variants (image_id, filename, width, height, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (main["id"], r["filename"], r["width"], r["height"], now()),
+            )
+            db.execute("UPDATE image_variants SET image_id = ? WHERE image_id = ?", (main["id"], r["id"]))
+            db.execute(
+                "UPDATE frame_state SET current_image_id = ? WHERE current_image_id = ?",
+                (main["id"], r["id"]),
+            )
+            db.execute(
+                "UPDATE frame_state SET shown_image_id = ? WHERE shown_image_id = ?",
+                (main["id"], r["id"]),
+            )
+            db.execute("DELETE FROM image_tags WHERE image_id = ?", (r["id"],))
+            db.execute("DELETE FROM images WHERE id = ?", (r["id"],))
+        add_image_tags(db, main["id"], tags)
+        drop_unused_tags(db)
+        bump_all_frames(db)
+        image = image_dict(db, image_row(db, main["id"]))
+    return {"ok": True, "image": image, "merged": ids[1:]}
+
+
+@app.post("/api/variants/{variant_id}/main")
+def api_variant_make_main(variant_id: int):
+    """Make a version the photo's main file (the one the gallery shows, and
+    frames get when no version fits better)."""
+    with db_conn() as db:
+        v = variant_row(db, variant_id)
+        row = image_row(db, v["image_id"])
+        db.execute(
+            "UPDATE images SET filename = ?, width = ?, height = ? WHERE id = ?",
+            (v["filename"], v["width"], v["height"], row["id"]),
+        )
+        db.execute(
+            "UPDATE image_variants SET filename = ?, width = ?, height = ? WHERE id = ?",
+            (row["filename"], row["width"], row["height"], variant_id),
+        )
+        bump_all_frames(db)
+        image = image_dict(db, image_row(db, row["id"]))
+    return {"ok": True, "image": image}
+
+
+@app.post("/api/variants/{variant_id}/separate")
+def api_variant_separate(variant_id: int):
+    """Take a version out of its photo: it becomes a photo of its own (with
+    the same tags), at the end of the gallery."""
+    with db_conn() as db:
+        v = variant_row(db, variant_id)
+        row = image_row(db, v["image_id"])
+        tags = image_tags(db, row["id"])
+        position = db.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM images").fetchone()[0]
+        cur = db.execute(
+            "INSERT INTO images (filename, original_name, width, height, position, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (v["filename"], row["original_name"], v["width"], v["height"], position, now()),
+        )
+        if tags:
+            add_image_tags(db, cur.lastrowid, tags)
+        db.execute("DELETE FROM image_variants WHERE id = ?", (variant_id,))
+        bump_all_frames(db)
+        image = image_dict(db, image_row(db, row["id"]))
+        new_image = image_dict(db, image_row(db, cur.lastrowid))
+    return {"ok": True, "image": image, "new_image": new_image}
+
+
+@app.delete("/api/variants/{variant_id}")
+def api_variant_delete(variant_id: int):
+    """Delete one version of a photo (its file too)."""
+    with db_conn() as db:
+        v = variant_row(db, variant_id)
+        db.execute("DELETE FROM image_variants WHERE id = ?", (variant_id,))
+        bump_all_frames(db)
+        row = db.execute("SELECT * FROM images WHERE id = ?", (v["image_id"],)).fetchone()
+        image = image_dict(db, row) if row is not None else None
+    discard_files(v["filename"])
+    return {"ok": True, "image": image}
 
 
 class BulkTagRequest(BaseModel):
@@ -2685,12 +2960,15 @@ def build_frame_state(frame_id: str = FRAME_ID) -> dict:
         # The whole library in gallery order, so the frame can browse beyond
         # the slideshow's selection and keep every photo for offline use.
         tag_map = tags_by_image(db)
-        library = [
-            {"id": r["id"], "url": f"/images/{r['filename']}", "tags": tag_map.get(r["id"], [])}
-            for r in db.execute(
-                "SELECT id, filename FROM images ORDER BY position IS NULL, position, id DESC"
-            ).fetchall()
-        ]
+        variant_map = variants_by_image(db)
+        rows_by_id = {}
+        library = []
+        for r in db.execute(
+            "SELECT id, filename, width, height FROM images ORDER BY position IS NULL, position, id DESC"
+        ).fetchall():
+            rows_by_id[r["id"]] = r
+            library.append({"id": r["id"], "url": f"/images/{r['filename']}",
+                            "tags": tag_map.get(r["id"], [])})
 
     mode = state["mode"]
     single = None
@@ -2703,6 +2981,18 @@ def build_frame_state(frame_id: str = FRAME_ID) -> dict:
                 mode = "slideshow"
             else:
                 single = image_dict(db, row)
+
+    # Photos with several versions: each frame gets the one that fits its
+    # screen (as it is held now) best. The frame caches by URL, so a turned
+    # frame fetches the other version by itself.
+    screen = screen_dict(state)
+    for ref in ([single] if single else []) + images + library:
+        row = rows_by_id.get(ref["id"])
+        variants = variant_map.get(ref["id"])
+        if row is not None and variants:
+            filename, variant_id = best_file(row, variants, screen)
+            ref["url"] = f"/images/{filename}"
+            ref["variant_id"] = variant_id
 
     kind = frame_kind(state)
     if kind["features"]["dithered_images"]:
@@ -2799,23 +3089,28 @@ def api_frame_image(
     small microcontroller can stream it straight to the panel."""
     with db_conn() as db:
         state = ensure_frame(db, frame_id)
-        row = db.execute("SELECT filename FROM images WHERE id = ?", (image_id,)).fetchone()
+        row = db.execute(
+            "SELECT filename, width, height FROM images WHERE id = ?", (image_id,)
+        ).fetchone()
+        variants = image_variants(db, image_id) if row is not None else []
     if row is None:
         raise HTTPException(status_code=404, detail="Image not found")
     kind = frame_kind(state)
     screen = screen_dict(state)
     if kind["display_type"] != "eink" or not screen:
         raise HTTPException(status_code=400, detail="Only for e-ink frames that reported their size")
+    # The version of the photo that fits the panel best.
+    filename, _ = best_file(row, variants, screen)
     width, height = screen["width"], screen["height"]
     mode = display_mode(state)
     colors = kind["colors"]
     # v2: black borders in fit mode (were paper white), so old copies differ.
     key = hashlib.sha1((",".join(colors) + "|v2").encode()).hexdigest()[:10]
-    stem = Path(row["filename"]).stem
+    stem = Path(filename).stem
     path = DITHERED_DIR / f"{stem}_{width}x{height}_{mode}_{key}.png"
     if not path.is_file():
         DITHERED_DIR.mkdir(parents=True, exist_ok=True)
-        image = dithered_image(DATA_DIR / row["filename"], width, height, mode, colors)
+        image = dithered_image(DATA_DIR / filename, width, height, mode, colors)
         tmp = path.with_suffix(".part")
         image.save(tmp, "PNG", optimize=True)
         tmp.replace(path)
@@ -3053,10 +3348,16 @@ def api_frame_heartbeat(
                 (1 if asleep else 0, state["id"]),
             )
         if screen_width and screen_height and screen_width > 0 and screen_height > 0:
+            old = screen_dict(state)
             db.execute(
                 "UPDATE frame_state SET screen_width = ?, screen_height = ? WHERE id = ?",
                 (screen_width, screen_height, state["id"]),
             )
+            # Turned (or a new screen): photos with several versions may now
+            # fit better in another one, so the frame should fetch its state.
+            if (old is None or old["width"] * screen_height != old["height"] * screen_width) and \
+                    db.execute("SELECT 1 FROM image_variants LIMIT 1").fetchone():
+                bump_version(db, state["id"])
         if version_code is not None:
             db.execute(
                 "UPDATE frame_state SET last_seen_at = ?, frame_version_code = ?, "
