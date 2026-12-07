@@ -633,6 +633,24 @@ let frame = null;
 
 let shownId = null;           // photo the frame last reported as displayed
 let frameOnline = false;
+// When a sleeping frame (e-ink) said it will check in again (ISO time), while
+// it is quiet and not late yet; null otherwise.
+let frameCheckinAt = null;
+
+/** "14:05", or "Tue 14:05" when it isn't today. */
+function checkinTime(iso) {
+  const t = new Date(iso);
+  const time = t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return t.toDateString() === new Date().toDateString()
+    ? time : t.toLocaleDateString([], { weekday: "short" }) + " " + time;
+}
+
+/** What to say when something is sent while the frame is not online. */
+function whenBack(what) {
+  return frameCheckinAt
+    ? "The frame checks in at " + checkinTime(frameCheckinAt) + "; it will " + what + " then"
+    : "The frame is offline; it will " + what + " when it is back";
+}
 let frameAsleep = null;       // what the frame last reported (null = unknown)
 let galleryScreen = null;     // the frame shape the gallery is drawn in
 let frameScreen = null;       // the shape the frame last reported
@@ -932,7 +950,8 @@ async function loadFrames() {
     storeFrame(currentFrameId);
     const select = $("#frameSelect");
     select.innerHTML = frames.map((f) => {
-      const label = (f.display_name || f.short_id || f.id) + (f.online ? "" : " (offline)");
+      const label = (f.display_name || f.short_id || f.id) +
+        (f.online ? "" : f.checkin_at ? " (check-in " + checkinTime(f.checkin_at) + ")" : " (offline)");
       return '<option value="' + escapeHtml(f.id) + '">' + escapeHtml(label) + "</option>";
     }).join("");
     select.value = currentFrameId;
@@ -1073,10 +1092,13 @@ async function removeFrame() {
 function updateFrameStatus() {
   const el = $("#frameStatus");
   const sleeping = frameOnline && frameAsleep === true;
+  const waiting = !frameOnline && !!frameCheckinAt;
   el.textContent = !currentFrameId ? "No frame"
+    : waiting ? "Waiting for check-in at " + checkinTime(frameCheckinAt)
     : !frameOnline ? "Frame offline"
     : sleeping ? "Frame sleeping" : "Frame online";
-  el.className = "pill " + (!frameOnline ? "offline" : sleeping ? "sleeping" : "online");
+  el.className = "pill " + (waiting ? "sleeping" : !frameOnline ? "offline" : sleeping ? "sleeping" : "online");
+  el.title = waiting ? "The frame sleeps until then; if it doesn't check in, it shows as offline" : "";
   const btn = $("#sleepBtn");
   btn.hidden = !currentFrameId || !frameHas("sleep");
   btn.textContent = sleeping ? "☀ Wake" : "☾ Sleep";
@@ -1167,6 +1189,7 @@ async function loadFrameState() {
     matchAll = frame.match_all;
     shownId = data.shown_image_id ?? null;
     frameOnline = !!data.online;
+    frameCheckinAt = data.checkin_at || null;
     updateFrameStatus();
     $("#showClock").checked = !!data.show_clock;
     setDisplayModeRadio(data.display_mode || (data.blur_background ? "blur" : "fit"));
@@ -1193,6 +1216,10 @@ async function refreshStatus() {
   if (data.kind) applyFrameKind(data.kind);
   const next = data.shown_image_id ?? null;
   const nextOnline = !!data.online;
+  if ((data.checkin_at || null) !== frameCheckinAt) {
+    frameCheckinAt = data.checkin_at || null;
+    updateFrameStatus();
+  }
   if ((next !== shownId || nextOnline !== frameOnline) && !draggedCard) {
     const previous = shownId;
     shownId = next;
@@ -1717,7 +1744,7 @@ $("#gallery").addEventListener("click", async (e) => {
       await syncVersion();
       renderSlideshowNote();
       toast(frameOnline ? "Showing “" + (img.name || "untitled") + "” on the frame"
-        : "The frame is offline; it will show this photo when it is back", "ok");
+        : whenBack("show this photo"), "ok");
     } else if (btn.dataset.act === "delete") {
       if (!confirm("Delete “" + (img.name || "untitled") + "”?")) return;
       await api("/api/images/" + id, { method: "DELETE" });
@@ -1880,7 +1907,7 @@ $("#sleepBtn").addEventListener("click", async () => {
   try {
     await sendJson(withFrame("/api/frame/sleep"), "POST", { action: action });
     toast(action === "sleep" ? "Frame going to sleep…" : "Waking the frame…", "ok");
-    if (!frameOnline) toast("The frame is offline; it will do this when it is back", "ok");
+    if (!frameOnline) toast(whenBack("do this"), "ok");
   } catch (err) {
     toast("Could not send that to the frame: " + err.message, "error");
   }
@@ -2078,7 +2105,7 @@ $("#restartFrameBtn").addEventListener("click", async () => {
   if (!confirm("Restart the app on frame " + currentFrameLabel() + " now?")) return;
   try {
     await api(withFrame("/api/frame/restart"), { method: "POST" });
-    toast(frameOnline ? "Frame restart requested" : "Frame is offline; restart queued", "ok");
+    toast(frameOnline ? "Frame restart requested" : whenBack("restart"), "ok");
   } catch (e) {
     toast("Could not restart the frame: " + e.message, "error");
   }

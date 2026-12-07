@@ -104,7 +104,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 30
+SERVER_VERSION = 31
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -737,7 +737,7 @@ def frame_public(state: sqlite3.Row) -> dict:
         "display_name": name or short_id,
         "created_at": state["created_at"],
         "last_seen_at": state["last_seen_at"],
-        "online": frame_online(state),
+        **presence_fields(state),
         "screen": screen_dict(state),
         "orientation": orientation_lock(state),
         "asleep": frame_asleep(state),
@@ -939,32 +939,45 @@ def image_dict(db, row, tags: list[str] | None = None) -> dict:
     }
 
 
+def _parse_time(value) -> datetime | None:
+    if not value:
+        return None
+    try:
+        t = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+# How late a frame may be for the check-in it asked for before it counts as
+# offline.
+CHECKIN_GRACE_SECONDS = ONLINE_TIMEOUT_SECONDS + 60
+
+
+def frame_presence(state) -> tuple[str, str | None]:
+    """online: checked in recently. waiting: went quiet after asking for a
+    check-in time (sleeping e-ink frames), returned as the second value,
+    and that time (plus some grace) hasn't passed. offline: otherwise."""
+    seen_at = _parse_time(state["last_seen_at"])
+    if seen_at is None:
+        return "offline", None
+    now_ = datetime.now(timezone.utc)
+    if (now_ - seen_at).total_seconds() <= ONLINE_TIMEOUT_SECONDS:
+        return "online", None
+    checkin = _parse_time(state["next_contact_at"] if "next_contact_at" in state.keys() else None)
+    if checkin and checkin > seen_at and now_ <= checkin + timedelta(seconds=CHECKIN_GRACE_SECONDS):
+        return "waiting", checkin.isoformat()
+    return "offline", None
+
+
 def frame_online(state) -> bool:
     """True if the frame checked in recently."""
-    seen = state["last_seen_at"]
-    if not seen:
-        return False
-    try:
-        seen_at = datetime.fromisoformat(seen)
-    except ValueError:
-        return False
-    if seen_at.tzinfo is None:
-        seen_at = seen_at.replace(tzinfo=timezone.utc)
-    age = (datetime.now(timezone.utc) - seen_at).total_seconds()
-    if age <= ONLINE_TIMEOUT_SECONDS:
-        return True
-    # Frames that sleep between contacts (e-ink) say when they come back;
-    # until then (plus some slack) they count as online.
-    nxt = state["next_contact_at"] if "next_contact_at" in state.keys() else None
-    if nxt:
-        try:
-            nxt_at = datetime.fromisoformat(nxt)
-        except ValueError:
-            return False
-        if nxt_at.tzinfo is None:
-            nxt_at = nxt_at.replace(tzinfo=timezone.utc)
-        return datetime.now(timezone.utc) <= nxt_at + timedelta(seconds=ONLINE_TIMEOUT_SECONDS + 60)
-    return False
+    return frame_presence(state)[0] == "online"
+
+
+def presence_fields(state) -> dict:
+    presence, checkin = frame_presence(state)
+    return {"online": presence == "online", "presence": presence, "checkin_at": checkin}
 
 
 def server_files_version() -> int:
@@ -2668,7 +2681,7 @@ def build_frame_state(frame_id: str = FRAME_ID) -> dict:
         "shown_at": state["shown_at"],
         "last_seen_at": state["last_seen_at"],
         "restart_id": state["restart_id"],
-        "online": frame_online(state),
+        **presence_fields(state),
         "update": update_dict(state) if kind["features"]["updates"] else None,
         "version_info": version_info(state),
     }
@@ -2889,7 +2902,7 @@ def api_frame_status(frame_id: str = FRAME_ID):
         "shown_at": state["shown_at"],
         "last_seen_at": state["last_seen_at"],
         "restart_id": state["restart_id"],
-        "online": frame_online(state),
+        **presence_fields(state),
         "update": update_dict(state) if frame_features(state)["updates"] else None,
         "version_info": version_info(state),
         "kind": frame_kind(state),
@@ -2927,6 +2940,7 @@ def api_frame_heartbeat(
     device_model: str | None = None,
     os_version: str | None = None,
     sleep_seconds: int | None = None,
+    checkin_at: str | None = None,
 ):
     """Mark the frame as alive; called on every poll (and when it turns).
 
@@ -2955,8 +2969,16 @@ def api_frame_heartbeat(
             kind_updates["device_model"] = device_model.strip()[:80] or None
         if os_version is not None:
             kind_updates["os_version"] = os_version.strip()[:40] or None
-        # A frame that sleeps until its next contact (e-ink) says how long.
-        if sleep_seconds is not None:
+        # A frame that goes quiet until a check-in time it asks for (e-ink
+        # frames sleeping between photos): either an absolute time or a
+        # number of seconds. The web app shows "waiting for check-in".
+        if checkin_at:
+            at = _parse_time(checkin_at)
+            if at is None:
+                raise HTTPException(status_code=400, detail="checkin_at must be an ISO 8601 time")
+            limit = datetime.now(timezone.utc) + timedelta(days=7)
+            kind_updates["next_contact_at"] = min(at, limit).isoformat()
+        elif sleep_seconds is not None:
             kind_updates["next_contact_at"] = (
                 (datetime.now(timezone.utc) + timedelta(seconds=max(0, min(sleep_seconds, 7 * 86400)))).isoformat()
                 if sleep_seconds > 0 else None
