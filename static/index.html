@@ -640,7 +640,7 @@ let frameCheckinAt = null;
 /** "14:05", or "Tue 14:05" when it isn't today. */
 function checkinTime(iso) {
   const t = new Date(iso);
-  const time = t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const time = t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   return t.toDateString() === new Date().toDateString()
     ? time : t.toLocaleDateString([], { weekday: "short" }) + " " + time;
 }
@@ -1393,14 +1393,14 @@ function renderBluetooth(data) {
     name.textContent = dev.name || "(unnamed device)";
     const meta = document.createElement("div");
     meta.className = "bt-meta";
-    const seen = dev.last_seen ? new Date(dev.last_seen).toLocaleString() : "unknown";
+    const seen = dev.last_seen ? new Date(dev.last_seen).toLocaleString([], { hourCycle: "h23" }) : "unknown";
     meta.textContent = dev.address + " · seen " + (dev.seen_count ?? 0) + "× · RSSI " +
       (dev.rssi ?? "?") + " · " + seen;
     const by = document.createElement("div");
     by.className = "bt-meta";
     by.textContent = dev.seen_by && dev.seen_by.length
       ? "Seen by " + dev.seen_by.map((s) =>
-          s.frame_name + " (" + new Date(s.last_seen).toLocaleString() + ")").join(", ")
+          s.frame_name + " (" + new Date(s.last_seen).toLocaleString([], { hourCycle: "h23" }) + ")").join(", ")
       : "";
     const input = document.createElement("input");
     input.type = "text";
@@ -2215,7 +2215,7 @@ function renderTrash() {
       name.textContent = d.name || "untitled";
       name.title = d.name || "";
       const when = document.createElement("div");
-      when.textContent = "Deleted " + new Date(d.deleted_at).toLocaleString();
+      when.textContent = "Deleted " + new Date(d.deleted_at).toLocaleString([], { hourCycle: "h23" });
       const tags = document.createElement("div");
       tags.textContent = d.tags.length ? d.tags.join(", ") : "no tags";
       tags.title = tags.textContent;
