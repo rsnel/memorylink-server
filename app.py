@@ -104,7 +104,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 35
+SERVER_VERSION = 36
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -476,6 +476,9 @@ def init_db() -> None:
             db.execute("ALTER TABLE frame_state ADD COLUMN match_all INTEGER NOT NULL DEFAULT 1")
         if "random" not in cols:
             db.execute("ALTER TABLE frame_state ADD COLUMN random INTEGER NOT NULL DEFAULT 0")
+        if "filter_draft" not in cols:
+            # Tag choices made in the web app but not yet sent to the frame.
+            db.execute("ALTER TABLE frame_state ADD COLUMN filter_draft TEXT")
         if "show_clock" not in cols:
             db.execute("ALTER TABLE frame_state ADD COLUMN show_clock INTEGER NOT NULL DEFAULT 0")
         if "blur_background" not in cols:
@@ -881,9 +884,15 @@ def expand_upload_tags(templates: list[str], when: datetime | None = None) -> li
 def rename_in_filters(db, old: str, new: str | None) -> None:
     """Keep every frame's slideshow filter in step with a renamed/deleted tag."""
     states = db.execute(
-        "SELECT id, tag_filter, exclude_tags FROM frame_state"
+        "SELECT id, tag_filter, exclude_tags, filter_draft FROM frame_state"
     ).fetchall()
     for state in states:
+        draft = filter_draft(state)
+        if draft and (old in draft["tags"] or old in draft["exclude_tags"]):
+            for key in ("tags", "exclude_tags"):
+                draft[key] = [t for t in dict.fromkeys(new if t == old else t for t in draft[key]) if t]
+            db.execute("UPDATE frame_state SET filter_draft = ? WHERE id = ?",
+                       (json.dumps(draft), state["id"]))
         updated = {}
         for column in ("tag_filter", "exclude_tags"):
             names = json.loads(state[column] or "[]")
@@ -2375,7 +2384,7 @@ def api_slideshow(req: SlideshowRequest, frame_id: str = FRAME_ID):
         db.execute(
             "UPDATE frame_state SET mode = 'slideshow', interval_seconds = ?, "
             "tag_filter = ?, exclude_tags = ?, match_all = ?, random = ?, "
-            "version = version + 1 WHERE id = ?",
+            "filter_draft = NULL, version = version + 1 WHERE id = ?",
             (
                 interval,
                 json.dumps(tags),
@@ -2394,6 +2403,50 @@ def api_slideshow(req: SlideshowRequest, frame_id: str = FRAME_ID):
         "match_all": req.match_all,
         "random": req.random,
     }
+
+
+def filter_draft(state) -> dict | None:
+    """Tag choices made in the web app and not yet sent with Start
+    slideshow (kept per frame, also while it is offline), or None."""
+    raw = state["filter_draft"] if "filter_draft" in state.keys() else None
+    if not raw:
+        return None
+    try:
+        draft = json.loads(raw)
+        return {
+            "tags": clean_tags(draft.get("tags") or []),
+            "exclude_tags": clean_tags(draft.get("exclude_tags") or []),
+            "match_all": draft.get("match_all", True) is not False,
+        }
+    except (ValueError, AttributeError):
+        return None
+
+
+class FilterDraftRequest(BaseModel):
+    tags: list[str] = []
+    exclude_tags: list[str] = []
+    match_all: bool = True
+
+
+@app.put("/api/frame/filter-draft")
+def api_put_filter_draft(req: FilterDraftRequest, frame_id: str = FRAME_ID):
+    """Remember unsent tag choices for this frame. Doesn't change what the
+    frame shows (no version bump); Start slideshow sends and clears them."""
+    draft = {"tags": clean_tags(req.tags), "exclude_tags": clean_tags(req.exclude_tags),
+             "match_all": req.match_all}
+    with db_conn() as db:
+        state = ensure_frame(db, frame_id)
+        db.execute("UPDATE frame_state SET filter_draft = ? WHERE id = ?",
+                   (json.dumps(draft), state["id"]))
+    return {"ok": True, "filter_draft": draft}
+
+
+@app.delete("/api/frame/filter-draft")
+def api_delete_filter_draft(frame_id: str = FRAME_ID):
+    with db_conn() as db:
+        state = ensure_frame(db, frame_id)
+        db.execute("UPDATE frame_state SET filter_draft = NULL WHERE id = ?", (state["id"],))
+    return {"ok": True, "filter_draft": None}
 
 
 class TransitionsRequest(BaseModel):
@@ -2672,6 +2725,7 @@ def build_frame_state(frame_id: str = FRAME_ID) -> dict:
             "exclude_tags": exclude_tags,
             "match_all": match_all,
         },
+        "filter_draft": filter_draft(state),
         "random": bool(state["random"]),
         "show_clock": bool(state["show_clock"]),
         "blur_background": display_mode(state) == "blur",

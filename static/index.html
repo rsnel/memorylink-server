@@ -973,10 +973,21 @@ async function loadFrames() {
   }
 }
 
-// Tag choices not yet sent to a frame (no Start slideshow yet), kept per
-// frame while this page is open, so switching frames doesn't lose them.
-const filterDrafts = new Map();
+// Tag choices not yet sent to a frame (no Start slideshow yet) are kept on
+// the server per frame (also while it is offline), so switching frames,
+// reloading or another browser shows them again. Sent in order.
 let frameLoadToken = 0;  // only the newest frame-state request may apply
+let draftChain = Promise.resolve();
+
+function saveFilterDraft() {
+  if (!currentFrameId || !frame) return;
+  const url = withFrame("/api/frame/filter-draft");
+  const body = filterIsDraft()
+    ? { tags: [...includeTags], exclude_tags: [...excludeTags], match_all: matchAll }
+    : null;
+  draftChain = draftChain.then(() => (body ? sendJson(url, "PUT", body) : api(url, { method: "DELETE" })))
+    .catch((e) => toast("Could not remember the tag choice: " + e.message, "error"));
+}
 
 function filterIsDraft() {
   return !!frame && (!sameSet(includeTags, frame.tags) || !sameSet(excludeTags, frame.exclude_tags) ||
@@ -985,15 +996,6 @@ function filterIsDraft() {
 
 async function switchFrame(id) {
   if (!id || id === currentFrameId) return;
-  if (currentFrameId) {
-    if (filterIsDraft()) {
-      filterDrafts.set(currentFrameId, {
-        include: [...includeTags], exclude: [...excludeTags], matchAll: matchAll,
-      });
-    } else {
-      filterDrafts.delete(currentFrameId);
-    }
-  }
   currentFrameId = id;
   storeFrame(id);
   frame = null;
@@ -1210,11 +1212,11 @@ async function loadFrameState() {
     includeTags = new Set(frame.tags);
     excludeTags = new Set(frame.exclude_tags);
     matchAll = frame.match_all;
-    const draft = filterDrafts.get(id);
+    const draft = data.filter_draft;
     if (draft) {
-      includeTags = new Set(draft.include);
-      excludeTags = new Set(draft.exclude);
-      matchAll = draft.matchAll;
+      includeTags = new Set(draft.tags);
+      excludeTags = new Set(draft.exclude_tags);
+      matchAll = draft.match_all;
     }
     shownId = data.shown_image_id ?? null;
     frameOnline = !!data.online;
@@ -1596,7 +1598,6 @@ $("#slideshowBtn").addEventListener("click", async () => {
       random: $("#randomOrder").checked,
     });
     $("#interval").value = data.interval_seconds;
-    filterDrafts.delete(currentFrameId);
     frame = Object.assign(frame || {}, {
       mode: "slideshow", current_image_id: null,
       tags: data.tags, exclude_tags: data.exclude_tags, match_all: data.match_all,
@@ -1630,17 +1631,20 @@ $("#tagChips").addEventListener("click", (e) => {
   else if (excludeTags.has(name)) excludeTags.delete(name);
   else includeTags.add(name);
   renderAll();
+  saveFilterDraft();
 });
 
 $("#matchMode").addEventListener("change", () => {
   matchAll = $("#matchMode").value === "all";
   renderGallery();
+  saveFilterDraft();
 });
 
 $("#clearFilterBtn").addEventListener("click", () => {
   includeTags.clear();
   excludeTags.clear();
   renderAll();
+  saveFilterDraft();
 });
 
 $("#selectNoneBtn").addEventListener("click", () => selectOnly([]));
