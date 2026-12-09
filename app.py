@@ -34,7 +34,7 @@ import urllib.request
 import uuid
 import zipfile
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
@@ -105,7 +105,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 39
+SERVER_VERSION = 40
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -385,7 +385,20 @@ def init_db() -> None:
             """
         )
         db.execute("CREATE INDEX IF NOT EXISTS image_variants_image ON image_variants(image_id)")
+        img_cols = {r["name"] for r in db.execute("PRAGMA table_info(images)").fetchall()}
+        if "taken_at" not in img_cols:
+            # When the photo was taken (YYYY-MM-DD): from EXIF at upload, from
+            # the file name, or set in the web app.
+            db.execute("ALTER TABLE images ADD COLUMN taken_at TEXT")
+            # Photos uploaded before this: the stored files have no EXIF any
+            # more, but camera file names often carry the date.
+            for r in db.execute("SELECT id, original_name FROM images").fetchall():
+                found = date_from_name(r["original_name"])
+                if found:
+                    db.execute("UPDATE images SET taken_at = ? WHERE id = ?", (found, r["id"]))
         del_cols = {r["name"] for r in db.execute("PRAGMA table_info(deleted_images)").fetchall()}
+        if "taken_at" not in del_cols:
+            db.execute("ALTER TABLE deleted_images ADD COLUMN taken_at TEXT")
         if "variants" not in del_cols:
             db.execute("ALTER TABLE deleted_images ADD COLUMN variants TEXT NOT NULL DEFAULT '[]'")
         db.execute(
@@ -510,6 +523,10 @@ def init_db() -> None:
         if "border_color" not in cols:
             # Colour around a whole photo in "fit" mode (#rrggbb).
             db.execute("ALTER TABLE frame_state ADD COLUMN border_color TEXT NOT NULL DEFAULT '#000000'")
+        if "on_this_day" not in cols:
+            # Slideshow prefers photos taken around today's date in earlier years.
+            db.execute("ALTER TABLE frame_state ADD COLUMN on_this_day INTEGER NOT NULL DEFAULT 0")
+            db.execute("ALTER TABLE frame_state ADD COLUMN otd_day TEXT")
         if "dither_settings" not in cols:
             # How photos are dithered for an e-ink frame (JSON, see dither_settings()).
             db.execute("ALTER TABLE frame_state ADD COLUMN dither_settings TEXT NOT NULL DEFAULT '{}'")
@@ -1020,6 +1037,7 @@ def image_dict(db, row, tags: list[str] | None = None, variants=None) -> dict:
         "width": row["width"],
         "height": row["height"],
         "created_at": row["created_at"],
+        "taken": row["taken_at"] if "taken_at" in row.keys() else None,
         "tags": tags,
         # Other versions (shapes) of this photo; frames get the best fit.
         "variants": [variant_dict(v) for v in variants],
@@ -1174,13 +1192,16 @@ def insert_image(
     width: int,
     height: int,
     tags: list[str] | None = None,
+    taken_at: str | None = None,
 ) -> dict:
+    if taken_at is None:
+        taken_at = date_from_name(original_name)
     with db_conn() as db:
         position = db.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM images").fetchone()[0]
         cur = db.execute(
-            "INSERT INTO images (filename, original_name, width, height, position, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (filename, original_name, width, height, position, now()),
+            "INSERT INTO images (filename, original_name, width, height, position, created_at, taken_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (filename, original_name, width, height, position, now(), taken_at),
         )
         if tags:
             add_image_tags(db, cur.lastrowid, tags)
@@ -1250,6 +1271,48 @@ def scaled_image_path(filename: str) -> Path:
             return original
 
     return cached
+
+
+# ---- when a photo was taken ---------------------------------------------------
+
+_NAME_DATE = re.compile(r"(?<!\d)((?:19|20)\d\d)[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?!\d)")
+
+
+def valid_date(year: int, month: int, day: int) -> str | None:
+    try:
+        d = date(year, month, day)
+    except ValueError:
+        return None
+    if d.year < 1826 or d > date.today() + timedelta(days=1):
+        return None
+    return d.isoformat()
+
+
+def exif_taken(data: bytes) -> str | None:
+    """YYYY-MM-DD from the photo's EXIF (DateTimeOriginal, else
+    DateTimeDigitized, else DateTime), or None."""
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            exif = img.getexif()
+            sub = exif.get_ifd(0x8769) if exif else {}
+            for value in (sub.get(36867), sub.get(36868), exif.get(306) if exif else None):
+                if isinstance(value, bytes):
+                    value = value.decode(errors="ignore")
+                m = re.match(r"\s*(\d{4})[:\-](\d\d)[:\-](\d\d)", str(value or ""))
+                if m:
+                    taken = valid_date(int(m[1]), int(m[2]), int(m[3]))
+                    if taken:
+                        return taken
+    except Exception:  # noqa: BLE001 - no EXIF is fine
+        return None
+    return None
+
+
+def date_from_name(name: str | None) -> str | None:
+    """YYYY-MM-DD from a file name like IMG_20190612_101530.jpg,
+    PXL_20261207_…, IMG-20190612-WA0001.jpg or 2019-06-12 beach.jpg."""
+    m = _NAME_DATE.search(name or "")
+    return valid_date(int(m[1]), int(m[2]), int(m[3])) if m else None
 
 
 def normalize_and_save(data: bytes) -> tuple[str, int, int]:
@@ -1663,11 +1726,12 @@ async def api_upload(
             continue
         try:
             filename, width, height = normalize_and_save(data)
+            taken_at = exif_taken(data) or date_from_name(uf.filename)
         except HTTPException:
             skipped.append(uf.filename or "unnamed file")
             continue
         saved.append(
-            insert_image(filename, uf.filename or filename, width, height, new_tags)
+            insert_image(filename, uf.filename or filename, width, height, new_tags, taken_at)
         )
     if not saved:
         raise HTTPException(status_code=400, detail="No readable images uploaded")
@@ -2196,12 +2260,12 @@ def move_to_deleted(image_id: int, user: str) -> None:
             kept_variants.append({"filename": v["filename"], "width": v["width"], "height": v["height"]})
         db.execute(
             "INSERT OR REPLACE INTO deleted_images (id, filename, original_name, width, "
-            "height, position, created_at, tags, deleted_by, folder, deleted_at, variants) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "height, position, created_at, tags, deleted_by, folder, deleted_at, variants, taken_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 row["id"], filename, row["original_name"], row["width"], row["height"],
                 row["position"], row["created_at"], json.dumps(tags), user, folder, now(),
-                json.dumps(kept_variants),
+                json.dumps(kept_variants), row["taken_at"],
             ),
         )
         forget_image(db, image_id)
@@ -2292,10 +2356,10 @@ def api_deleted_restore(deleted_id: int):
             image_id = None  # the id was reused somehow; take a new one
         cur = db.execute(
             "INSERT INTO images (id, filename, original_name, width, height, position, "
-            "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "created_at, taken_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 image_id, filename, row["original_name"], row["width"], row["height"],
-                row["position"], row["created_at"],
+                row["position"], row["created_at"], row["taken_at"],
             ),
         )
         tags = json.loads(row["tags"] or "[]")
@@ -2414,6 +2478,58 @@ async def api_add_variants(image_id: int, files: list[UploadFile] = File(...)):
     return {"ok": True, "image": image, "skipped": skipped}
 
 
+class TakenRequest(BaseModel):
+    image_ids: list[int]
+    taken: str | None = None  # YYYY-MM-DD, or None/"" to clear
+
+
+@app.post("/api/images/taken")
+def api_set_taken(req: TakenRequest):
+    """Set (or clear) when photos were taken."""
+    taken = None
+    if req.taken:
+        m = re.fullmatch(r"\s*(\d{4})-(\d{1,2})-(\d{1,2})\s*", req.taken)
+        taken = valid_date(int(m[1]), int(m[2]), int(m[3])) if m else None
+        if taken is None:
+            raise HTTPException(status_code=400, detail="Not a date: use YYYY-MM-DD")
+    with db_conn() as db:
+        for image_id in req.image_ids:
+            db.execute("UPDATE images SET taken_at = ? WHERE id = ?", (taken, image_id))
+        bump_all_frames(db)
+    return {"ok": True, "taken": taken, "image_ids": req.image_ids}
+
+
+# ---- on this day ---------------------------------------------------------------
+#
+# A slideshow option: photos taken around today's date in earlier years get
+# the slideshow to themselves (within its tag filter); on days without any,
+# the normal selection plays. Days are the server's local days.
+
+ON_THIS_DAY_WINDOW = 3  # days either side
+
+
+def on_this_day_matches(images: list[dict], today: date | None = None) -> list[dict]:
+    today = today or date.today()
+    found = []
+    for img in images:
+        taken = img.get("taken")
+        if not taken:
+            continue
+        try:
+            t = date.fromisoformat(taken)
+        except ValueError:
+            continue
+        if t.year >= today.year:
+            continue
+        # Same day of the year (29 Feb counts as 28 Feb in other years),
+        # also across the turn of the year.
+        day = min(t.day, 28) if t.month == 2 and t.day == 29 else t.day
+        best = min(abs((date(today.year + dy, t.month, day) - today).days) for dy in (-1, 0, 1))
+        if best <= ON_THIS_DAY_WINDOW:
+            found.append(img)
+    return found
+
+
 class MergeVersionsRequest(BaseModel):
     image_ids: list[int]  # the first one stays; the others become its versions
 
@@ -2488,9 +2604,9 @@ def api_variant_separate(variant_id: int):
         tags = image_tags(db, row["id"])
         position = db.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM images").fetchone()[0]
         cur = db.execute(
-            "INSERT INTO images (filename, original_name, width, height, position, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (v["filename"], row["original_name"], v["width"], v["height"], position, now()),
+            "INSERT INTO images (filename, original_name, width, height, position, created_at, taken_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (v["filename"], row["original_name"], v["width"], v["height"], position, now(), row["taken_at"]),
         )
         if tags:
             add_image_tags(db, cur.lastrowid, tags)
@@ -2652,6 +2768,7 @@ class SlideshowRequest(BaseModel):
     exclude_tags: list[str] = []
     match_all: bool = True
     random: bool = False
+    on_this_day: bool = False
 
 
 @app.post("/api/frame/slideshow")
@@ -2664,14 +2781,16 @@ def api_slideshow(req: SlideshowRequest, frame_id: str = FRAME_ID):
         interval = clamp_interval(state, req.interval_seconds)
         db.execute(
             "UPDATE frame_state SET mode = 'slideshow', interval_seconds = ?, "
-            "tag_filter = ?, exclude_tags = ?, match_all = ?, random = ?, "
-            "filter_draft = NULL, version = version + 1 WHERE id = ?",
+            "tag_filter = ?, exclude_tags = ?, match_all = ?, random = ?, on_this_day = ?, "
+            "otd_day = ?, filter_draft = NULL, version = version + 1 WHERE id = ?",
             (
                 interval,
                 json.dumps(tags),
                 json.dumps(excludes),
                 1 if req.match_all else 0,
                 1 if req.random else 0,
+                1 if req.on_this_day else 0,
+                date.today().isoformat(),
                 state["id"],
             ),
         )
@@ -2683,6 +2802,7 @@ def api_slideshow(req: SlideshowRequest, frame_id: str = FRAME_ID):
         "exclude_tags": excludes,
         "match_all": req.match_all,
         "random": req.random,
+        "on_this_day": req.on_this_day,
     }
 
 
@@ -2999,6 +3119,17 @@ def build_frame_state(frame_id: str = FRAME_ID) -> dict:
         match_all = bool(state["match_all"])
         transitions = json.loads(state["transitions"] or "[]")
         images = list_images(db, tag_filter or None, match_all, exclude_tags or None)
+        # "On this day": photos from around today in earlier years, if any.
+        otd = None
+        if state["on_this_day"]:
+            today = date.today()
+            matches = on_this_day_matches(images, today)
+            otd = {"enabled": True, "date": today.isoformat(), "matches": len(matches),
+                   "window_days": ON_THIS_DAY_WINDOW}
+            if matches:
+                images = matches
+            if state["otd_day"] != today.isoformat():
+                db.execute("UPDATE frame_state SET otd_day = ? WHERE id = ?", (today.isoformat(), state["id"]))
         # The whole library in gallery order, so the frame can browse beyond
         # the slideshow's selection and keep every photo for offline use.
         tag_map = tags_by_image(db)
@@ -3051,6 +3182,7 @@ def build_frame_state(frame_id: str = FRAME_ID) -> dict:
         "interval_seconds": clamp_interval(state, state["interval_seconds"]),
         "image": single,
         "images": images,
+        "on_this_day_today": otd,
         "library": library,
         "filter": {
             "tags": tag_filter,
@@ -3059,6 +3191,7 @@ def build_frame_state(frame_id: str = FRAME_ID) -> dict:
         },
         "filter_draft": filter_draft(state),
         "random": bool(state["random"]),
+        "on_this_day": bool(state["on_this_day"]),
         "show_clock": bool(state["show_clock"]),
         "blur_background": display_mode(state) == "blur",
         "display_mode": display_mode(state),
@@ -3389,11 +3522,19 @@ def api_frame_wait(
             state = db.execute(
                 "SELECT version, update_id, update_status, show_clock, "
                 "blur_background, display_mode, orientation_lock, restart_id, "
-                "sleep_cmd_id, sleep_at, wake_at FROM frame_state WHERE id = ?",
+                "sleep_cmd_id, sleep_at, wake_at, on_this_day, otd_day FROM frame_state WHERE id = ?",
                 (frame_id,),
             ).fetchone()
             if state is None:
                 state = ensure_frame(db, frame_id)
+            # A new day: an "on this day" slideshow has other photos.
+            today = date.today().isoformat()
+            if state["on_this_day"] and state["otd_day"] != today:
+                db.execute(
+                    "UPDATE frame_state SET otd_day = ?, version = version + 1 WHERE id = ?",
+                    (today, frame_id),
+                )
+                state = db.execute("SELECT * FROM frame_state WHERE id = ?", (frame_id,)).fetchone()
             current_status = (
                 (state["update_status"] or "pending")
                 if (state["update_id"] or 0)
@@ -3452,6 +3593,7 @@ def api_frame_status(frame_id: str = FRAME_ID):
             "match_all": bool(state["match_all"]),
         },
         "random": bool(state["random"]),
+        "on_this_day": bool(state["on_this_day"]),
         "screen": screen_dict(state),
         "orientation": orientation_lock(state),
         "sleep": sleep_dict(state),

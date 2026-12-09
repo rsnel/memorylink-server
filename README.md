@@ -38,6 +38,14 @@ update status are per frame.
   common formats (JPEG/PNG/WebP/GIF/BMP). The new photos are selected right
   after the upload so they can be tagged in one go. Files that are not images
   are skipped and named in the message.
+- **On this day** — next to Shuffle: photos taken around today's date
+  (±3 days) in earlier years get the slideshow to themselves, within its tag
+  filter; on days without any the normal selection plays. Frames switch at
+  midnight (server time). When a photo was taken comes from its EXIF at
+  upload, else from a camera-style file name (`IMG_20190612_…`,
+  `PXL_…`, `IMG-20190612-WA…`, `2019-06-12 …`, also for photos uploaded
+  earlier), and can be set for selected photos with **Set date…**. Cards
+  show the date.
 - **E-ink picture** (e-ink frames) — the server dithers photos to the
   panel's few colours. Settings → *E-ink picture* shows one photo as the
   frame will show it while you try the method (Floyd–Steinberg: fine and
@@ -137,6 +145,7 @@ and combined again like any other.
 | POST | `/api/variants/{id}/separate` | make a version a photo of its own (same tags) |
 | DELETE | `/api/variants/{id}` | delete one version |
 | PUT | `/api/frame/border` | `{color: "#rrggbb"}` → colour around a whole photo ("Whole photo, with a border"), per frame |
+| POST | `/api/images/taken` | `{image_ids: [], taken: "YYYY-MM-DD" or null}` → set or clear when photos were taken |
 | PUT | `/api/frame/dither` | `{method: "floyd-steinberg"\|"atkinson", saturation, contrast, autolevels}` → how photos are dithered for this e-ink frame |
 | GET | `/api/frame/preview/{id}` | a photo as this e-ink frame shows it (PNG in the panel's colours); optional `method`, `saturation`, `contrast`, `autolevels` to try other settings |
 | POST | `/api/images/delete` | `{image_ids: []}` → delete several images |

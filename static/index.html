@@ -416,6 +416,7 @@
     <button id="slideshowBtn" class="primary" type="button">▶ Start slideshow</button>
     <label class="check muted">every <input id="interval" type="number" min="5" max="3600" value="30"> s</label>
     <label class="check" title="Every photo once, in a random order; then again in a new order"><input id="randomOrder" type="checkbox"> Shuffle</label>
+    <label class="check" title="Photos taken around today's date in earlier years get the slideshow to themselves; on days without any, the normal selection plays"><input id="onThisDay" type="checkbox"> On this day</label>
     <span id="slideshowNote"></span>
   </div>
 
@@ -458,6 +459,7 @@
   <div class="row">
     <button id="combineBtn" type="button" title="Stack the selected photos into one 1080×1920 portrait">Combine into portrait</button>
     <button id="fitBtn" type="button" title="Crop one photo to fill the 1080×1920 frame">Crop to portrait</button>
+    <button id="setDateBtn" type="button" title="Set when the selected photos were taken (used by “On this day”)">Set date…</button>
     <button id="mergeVersionsBtn" type="button" title="The selected photos are the same picture in different shapes: make them one photo, so every frame gets the shape that fits it best">Make one photo (versions)</button>
     <span class="spacer"></span>
     <button id="bulkDeleteBtn" class="danger" type="button">Delete</button>
@@ -955,7 +957,8 @@ function cardHtml(img) {
     '<div class="meta">' +
       '<div class="name" title="' + escapeHtml(img.name) + '">' + escapeHtml(img.name || "untitled") + "</div>" +
       '<div class="dims">' + shown.width + "×" + shown.height +
-        (nVersions > 1 ? " · " + (shown.id === null ? "main" : "other") + " version" : "") + "</div>" +
+        (nVersions > 1 ? " · " + (shown.id === null ? "main" : "other") + " version" : "") +
+        (img.taken ? ' · <span title="Taken">' + takenName(img.taken) + "</span>" : "") + "</div>" +
       '<div class="tags">' + tagHtml +
         '<button class="tag-add" type="button">+ tag</button>' +
       "</div>" +
@@ -1031,6 +1034,7 @@ function renderSelection() {
   sel.disabled = !tags.size;
   $("#fitBtn").disabled = n !== 1;
   $("#mergeVersionsBtn").disabled = n < 2;
+  $("#setDateBtn").disabled = n < 1;
   $("#combineBtn").disabled = n > 12;
   $("#bulkDeleteBtn").textContent = "Delete " + plural(n, "photo");
 }
@@ -1304,6 +1308,7 @@ function renderSlideshowNote() {
   const dirty = !sameSet(includeTags, frame.tags) || !sameSet(excludeTags, frame.exclude_tags) ||
     (includeTags.size > 1 && matchAll !== frame.match_all) ||
     $("#randomOrder").checked !== frame.random ||
+    $("#onThisDay").checked !== frame.on_this_day ||
     (parseInt($("#interval").value, 10) || 0) !== frame.interval_seconds;
   if (dirty) {
     note.className = "dirty";
@@ -1314,6 +1319,14 @@ function renderSlideshowNote() {
   const parts = [plural(playing.length, "photo")];
   if (frame.tags.length) parts.push("tagged " + frame.tags.join(frame.match_all ? " + " : " or "));
   if (frame.exclude_tags.length) parts.push("without " + frame.exclude_tags.join(", "));
+  if (frame.on_this_day) {
+    const today = onThisDay(playing);
+    note.textContent = today.length
+      ? "On this day: " + plural(today.length, "photo") + " from around " + dayName() + " in earlier years" +
+        " (of " + parts.join(", ") + ")."
+      : "On this day: no photos from around " + dayName() + " in earlier years, so playing " + parts.join(", ") + ".";
+    return;
+  }
   note.textContent = "Playing " + parts.join(", ") + ".";
 }
 
@@ -1326,6 +1339,7 @@ function applyFrameInfo(data) {
     exclude_tags: filter.exclude_tags || [],
     match_all: filter.match_all !== false,
     random: !!data.random,
+    on_this_day: !!data.on_this_day,
     interval_seconds: data.interval_seconds,
   };
   renderUpdateInfo(data.update);
@@ -1360,6 +1374,7 @@ async function loadFrameState() {
     stateVersion = data.version;
     $("#interval").value = frame.interval_seconds;
     $("#randomOrder").checked = frame.random;
+    $("#onThisDay").checked = frame.on_this_day;
     includeTags = new Set(frame.tags);
     excludeTags = new Set(frame.exclude_tags);
     matchAll = frame.match_all;
@@ -1754,12 +1769,13 @@ $("#slideshowBtn").addEventListener("click", async () => {
       exclude_tags: [...excludeTags],
       match_all: matchAll,
       random: $("#randomOrder").checked,
+      on_this_day: $("#onThisDay").checked,
     });
     $("#interval").value = data.interval_seconds;
     frame = Object.assign(frame || {}, {
       mode: "slideshow", current_image_id: null,
       tags: data.tags, exclude_tags: data.exclude_tags, match_all: data.match_all,
-      random: data.random, interval_seconds: data.interval_seconds,
+      random: data.random, on_this_day: data.on_this_day, interval_seconds: data.interval_seconds,
     });
     await syncVersion();
     renderSlideshowNote();
@@ -1772,6 +1788,7 @@ $("#slideshowBtn").addEventListener("click", async () => {
 
 $("#interval").addEventListener("input", renderSlideshowNote);
 $("#randomOrder").addEventListener("change", renderSlideshowNote);
+$("#onThisDay").addEventListener("change", renderSlideshowNote);
 
 $("#frameSelect").addEventListener("change", (e) => switchFrame(e.target.value));
 $("#saveFrameNameBtn").addEventListener("click", saveFrameName);
@@ -2553,6 +2570,51 @@ $("#openTrashBtn").addEventListener("click", async () => {
 $("#closeTrashBtn").addEventListener("click", () => { $("#trash").hidden = true; });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("#trash").hidden) $("#trash").hidden = true;
+});
+
+// ---- when photos were taken; "on this day" ----
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const ON_THIS_DAY_WINDOW = 3;  // days either side, as on the server
+
+function takenName(iso) {
+  const [y, m, d] = iso.split("-").map(Number);
+  return d + " " + MONTHS[m - 1] + " " + y;
+}
+
+function dayName(today = new Date()) {
+  return today.getDate() + " " + ["January", "February", "March", "April", "May", "June", "July",
+    "August", "September", "October", "November", "December"][today.getMonth()];
+}
+
+/** Photos taken around today's date in earlier years (same rule as the server). */
+function onThisDay(list, today = new Date()) {
+  const t0 = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+  return list.filter((img) => {
+    if (!img.taken) return false;
+    const [y, m, d0] = img.taken.split("-").map(Number);
+    if (y >= today.getFullYear()) return false;
+    const d = (m === 2 && d0 === 29) ? 28 : d0;
+    return [-1, 0, 1].some((dy) =>
+      Math.abs(Date.UTC(today.getFullYear() + dy, m - 1, d) - t0) / 86400000 <= ON_THIS_DAY_WINDOW);
+  });
+}
+
+$("#setDateBtn").addEventListener("click", async () => {
+  const ids = images.map((i) => i.id).filter((id) => selected.has(id));
+  if (!ids.length) return;
+  const first = images.find((i) => i.id === ids[0]);
+  const answer = prompt("When were " + (ids.length > 1 ? "these " + ids.length + " photos" : "this photo") +
+    " taken? (YYYY-MM-DD; empty to clear)", first.taken || "");
+  if (answer === null) return;
+  try {
+    const data = await sendJson("/api/images/taken", "POST", { image_ids: ids, taken: answer.trim() || null });
+    for (const img of images) if (ids.includes(img.id)) img.taken = data.taken;
+    renderAll();
+    await syncVersion();
+    toast(data.taken ? "Taken on " + takenName(data.taken) : "Date cleared", "ok");
+  } catch (err) {
+    toast("Could not set the date: " + err.message, "error");
+  }
 });
 
 // ---- e-ink picture: dither settings and previews ----
