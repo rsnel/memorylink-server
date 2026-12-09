@@ -233,6 +233,7 @@
   .meta { padding: 9px 12px 4px; }
   .meta .name { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .meta .dims { font-size: 12px; color: var(--muted); margin-top: 1px; }
+  .meta .dims a.place { color: inherit; text-decoration: underline dotted; }
   .tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 7px; align-items: center; }
   .tag {
     background: #2c3240;
@@ -463,6 +464,7 @@
     <button id="combineBtn" type="button" title="Stack the selected photos into one 1080×1920 portrait">Combine into portrait</button>
     <button id="fitBtn" type="button" title="Crop one photo to fill the 1080×1920 frame">Crop to portrait</button>
     <button id="setDateBtn" type="button" title="Set when the selected photos were taken (used by “On this day”)">Set date…</button>
+    <button id="setPlaceBtn" type="button" title="Set where the selected photos were taken: “52.3731, 4.8922” or a map link">Set place…</button>
     <button id="mergeVersionsBtn" type="button" title="The selected photos are the same picture in different shapes: make them one photo, so every frame gets the shape that fits it best">Make one photo (versions)</button>
     <span class="spacer"></span>
     <button id="bulkDeleteBtn" class="danger" type="button">Delete</button>
@@ -982,7 +984,9 @@ function cardHtml(img) {
       '<div class="name" title="' + escapeHtml(img.name) + '">' + escapeHtml(img.name || "untitled") + "</div>" +
       '<div class="dims">' + shown.width + "×" + shown.height +
         (nVersions > 1 ? " · " + (shown.id === null ? "main" : "other") + " version" : "") +
-        (img.taken ? ' · <span title="Taken">' + takenName(img.taken) + "</span>" : "") + "</div>" +
+        (img.taken ? ' · <span title="Taken">' + takenName(img.taken) + "</span>" : "") +
+        (img.location ? ' · <a class="place" href="' + mapUrl(img.location) + '" target="_blank" rel="noopener" ' +
+          'title="Taken at ' + placeName(img.location) + ' (OpenStreetMap)">&#128205;&#xFE0E; map</a>' : "") + "</div>" +
       '<div class="tags">' + tagHtml +
         '<button class="tag-add" type="button">+ tag</button>' +
       "</div>" +
@@ -1059,6 +1063,7 @@ function renderSelection() {
   $("#fitBtn").disabled = n !== 1;
   $("#mergeVersionsBtn").disabled = n < 2;
   $("#setDateBtn").disabled = n < 1;
+  $("#setPlaceBtn").disabled = n < 1;
   $("#combineBtn").disabled = n > 12;
   $("#bulkDeleteBtn").textContent = "Delete " + plural(n, "photo");
 }
@@ -2646,6 +2651,32 @@ $("#setDateBtn").addEventListener("click", async () => {
     toast(data.taken ? "Taken on " + takenName(data.taken) : "Date cleared", "ok");
   } catch (err) {
     toast("Could not set the date: " + err.message, "error");
+  }
+});
+
+// ---- where photos were taken: from EXIF GPS at upload, or set here ----
+function placeName(loc) {
+  return loc.lat.toFixed(5) + ", " + loc.lon.toFixed(5);
+}
+function mapUrl(loc) {
+  return "https://www.openstreetmap.org/?mlat=" + loc.lat + "&mlon=" + loc.lon + "#map=15/" + loc.lat + "/" + loc.lon;
+}
+
+$("#setPlaceBtn").addEventListener("click", async () => {
+  const ids = images.map((i) => i.id).filter((id) => selected.has(id));
+  if (!ids.length) return;
+  const first = images.find((i) => i.id === ids[0]);
+  const answer = prompt("Where were " + (ids.length > 1 ? "these " + ids.length + " photos" : "this photo") +
+    " taken? Latitude, longitude (e.g. 52.3731, 4.8922) or a link from OpenStreetMap or Google Maps; " +
+    "empty to clear.", first.location ? placeName(first.location) : "");
+  if (answer === null) return;
+  try {
+    const data = await sendJson("/api/images/location", "POST", { image_ids: ids, location: answer.trim() || null });
+    for (const img of images) if (ids.includes(img.id)) img.location = data.location;
+    renderAll();
+    toast(data.location ? "Place set: " + placeName(data.location) : "Place cleared", "ok");
+  } catch (err) {
+    toast("Could not set the place: " + err.message, "error");
   }
 });
 

@@ -106,7 +106,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 42
+SERVER_VERSION = 43
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -398,9 +398,17 @@ def init_db() -> None:
                 found = date_from_name(r["original_name"])
                 if found:
                     db.execute("UPDATE images SET taken_at = ? WHERE id = ?", (found, r["id"]))
+        if "lat" not in img_cols:
+            # Where the photo was taken (degrees, WGS 84): from EXIF GPS at
+            # upload or set in the web app. Stored files carry no EXIF.
+            db.execute("ALTER TABLE images ADD COLUMN lat REAL")
+            db.execute("ALTER TABLE images ADD COLUMN lon REAL")
         del_cols = {r["name"] for r in db.execute("PRAGMA table_info(deleted_images)").fetchall()}
         if "taken_at" not in del_cols:
             db.execute("ALTER TABLE deleted_images ADD COLUMN taken_at TEXT")
+        if "lat" not in del_cols:
+            db.execute("ALTER TABLE deleted_images ADD COLUMN lat REAL")
+            db.execute("ALTER TABLE deleted_images ADD COLUMN lon REAL")
         if "variants" not in del_cols:
             db.execute("ALTER TABLE deleted_images ADD COLUMN variants TEXT NOT NULL DEFAULT '[]'")
         db.execute(
@@ -1054,6 +1062,7 @@ def image_dict(db, row, tags: list[str] | None = None, variants=None) -> dict:
         "height": row["height"],
         "created_at": row["created_at"],
         "taken": row["taken_at"] if "taken_at" in row.keys() else None,
+        "location": location_dict(row),
         "tags": tags,
         # Other versions (shapes) of this photo; frames get the best fit.
         "variants": [variant_dict(v) for v in variants],
@@ -1209,15 +1218,17 @@ def insert_image(
     height: int,
     tags: list[str] | None = None,
     taken_at: str | None = None,
+    location: tuple[float, float] | None = None,
 ) -> dict:
     if taken_at is None:
         taken_at = date_from_name(original_name)
+    lat, lon = location or (None, None)
     with db_conn() as db:
         position = db.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM images").fetchone()[0]
         cur = db.execute(
-            "INSERT INTO images (filename, original_name, width, height, position, created_at, taken_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (filename, original_name, width, height, position, now(), taken_at),
+            "INSERT INTO images (filename, original_name, width, height, position, created_at, taken_at, "
+            "lat, lon) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (filename, original_name, width, height, position, now(), taken_at, lat, lon),
         )
         if tags:
             add_image_tags(db, cur.lastrowid, tags)
@@ -1322,6 +1333,51 @@ def exif_taken(data: bytes) -> str | None:
     except Exception:  # noqa: BLE001 - no EXIF is fine
         return None
     return None
+
+
+def valid_location(lat, lon) -> tuple[float, float] | None:
+    try:
+        lat, lon = float(lat), float(lon)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lon)) or abs(lat) > 90 or abs(lon) > 180:
+        return None
+    if abs(lat) < 1e-6 and abs(lon) < 1e-6:
+        return None  # 0,0: a camera without a fix
+    return round(lat, 6), round(lon, 6)
+
+
+def exif_location(data: bytes) -> tuple[float, float] | None:
+    """(lat, lon) from the photo's EXIF GPS block, or None."""
+    def degrees(value):
+        d, m, sec = (float(x) for x in value)
+        return d + m / 60 + sec / 3600
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            gps = img.getexif().get_ifd(0x8825)
+            if not gps or 2 not in gps or 4 not in gps:
+                return None
+            lat, lon = degrees(gps[2]), degrees(gps[4])
+            ref_lat = gps.get(1, "N")
+            ref_lon = gps.get(3, "E")
+            if isinstance(ref_lat, bytes):
+                ref_lat = ref_lat.decode(errors="ignore")
+            if isinstance(ref_lon, bytes):
+                ref_lon = ref_lon.decode(errors="ignore")
+            if str(ref_lat).strip().upper().startswith("S"):
+                lat = -lat
+            if str(ref_lon).strip().upper().startswith("W"):
+                lon = -lon
+            return valid_location(lat, lon)
+    except Exception:  # noqa: BLE001 - no (usable) GPS is fine
+        return None
+
+
+def location_dict(row) -> dict | None:
+    keys = row.keys()
+    if "lat" not in keys or row["lat"] is None or row["lon"] is None:
+        return None
+    return {"lat": row["lat"], "lon": row["lon"]}
 
 
 def date_from_name(name: str | None) -> str | None:
@@ -1743,11 +1799,12 @@ async def api_upload(
         try:
             filename, width, height = normalize_and_save(data)
             taken_at = exif_taken(data) or date_from_name(uf.filename)
+            location = exif_location(data)
         except HTTPException:
             skipped.append(uf.filename or "unnamed file")
             continue
         saved.append(
-            insert_image(filename, uf.filename or filename, width, height, new_tags, taken_at)
+            insert_image(filename, uf.filename or filename, width, height, new_tags, taken_at, location)
         )
     if not saved:
         raise HTTPException(status_code=400, detail="No readable images uploaded")
@@ -2276,12 +2333,12 @@ def move_to_deleted(image_id: int, user: str) -> None:
             kept_variants.append({"filename": v["filename"], "width": v["width"], "height": v["height"]})
         db.execute(
             "INSERT OR REPLACE INTO deleted_images (id, filename, original_name, width, "
-            "height, position, created_at, tags, deleted_by, folder, deleted_at, variants, taken_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "height, position, created_at, tags, deleted_by, folder, deleted_at, variants, taken_at, "
+            "lat, lon) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 row["id"], filename, row["original_name"], row["width"], row["height"],
                 row["position"], row["created_at"], json.dumps(tags), user, folder, now(),
-                json.dumps(kept_variants), row["taken_at"],
+                json.dumps(kept_variants), row["taken_at"], row["lat"], row["lon"],
             ),
         )
         forget_image(db, image_id)
@@ -2372,10 +2429,10 @@ def api_deleted_restore(deleted_id: int):
             image_id = None  # the id was reused somehow; take a new one
         cur = db.execute(
             "INSERT INTO images (id, filename, original_name, width, height, position, "
-            "created_at, taken_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "created_at, taken_at, lat, lon) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 image_id, filename, row["original_name"], row["width"], row["height"],
-                row["position"], row["created_at"], row["taken_at"],
+                row["position"], row["created_at"], row["taken_at"], row["lat"], row["lon"],
             ),
         )
         tags = json.loads(row["tags"] or "[]")
@@ -2515,6 +2572,45 @@ def api_set_taken(req: TakenRequest):
     return {"ok": True, "taken": taken, "image_ids": req.image_ids}
 
 
+class LocationRequest(BaseModel):
+    image_ids: list[int]
+    location: str | None = None  # "lat, lon" or a map link; None/"" to clear
+
+
+_LOC_PATTERNS = [
+    re.compile(r"[?&#]mlat=(-?\d+(?:\.\d+)?)&mlon=(-?\d+(?:\.\d+)?)"),  # openstreetmap.org/?mlat=…&mlon=…
+    re.compile(r"[?&](?:q|query|ll)=(-?\d+(?:\.\d+)?)(?:,|%2C)\s*(-?\d+(?:\.\d+)?)"),  # maps links
+    re.compile(r"@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)"),  # google.com/maps/@lat,lon,zoom
+    re.compile(r"#map=\d+/(-?\d+(?:\.\d+)?)/(-?\d+(?:\.\d+)?)"),  # openstreetmap.org/#map=z/lat/lon
+    re.compile(r"geo:(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)"),
+    re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*[,; ]\s*(-?\d+(?:\.\d+)?)\s*$"),  # 52.37, 4.89
+]
+
+
+def parse_location(text: str) -> tuple[float, float] | None:
+    for pattern in _LOC_PATTERNS:
+        m = pattern.search(text)
+        if m:
+            return valid_location(m[1], m[2])
+    return None
+
+
+@app.post("/api/images/location")
+def api_set_location(req: LocationRequest):
+    """Set (or clear) where photos were taken."""
+    lat = lon = None
+    if req.location and req.location.strip():
+        found = parse_location(req.location.strip())
+        if found is None:
+            raise HTTPException(status_code=400, detail="Not a place: use “52.3731, 4.8922” or a map link")
+        lat, lon = found
+    with db_conn() as db:
+        for image_id in req.image_ids:
+            db.execute("UPDATE images SET lat = ?, lon = ? WHERE id = ?", (lat, lon, image_id))
+    location = {"lat": lat, "lon": lon} if lat is not None else None
+    return {"ok": True, "location": location, "image_ids": req.image_ids}
+
+
 # ---- on this day ---------------------------------------------------------------
 #
 # A slideshow option: photos taken around today's date in earlier years get
@@ -2584,6 +2680,13 @@ def api_merge_versions(req: MergeVersionsRequest):
             db.execute("DELETE FROM image_tags WHERE image_id = ?", (r["id"],))
             db.execute("DELETE FROM images WHERE id = ?", (r["id"],))
         add_image_tags(db, main["id"], tags)
+        # The same picture: when and where it was taken carry over if the
+        # main photo doesn't know.
+        taken = main["taken_at"] or next((r["taken_at"] for r in rows if r["taken_at"]), None)
+        place = next(((r["lat"], r["lon"]) for r in rows if r["lat"] is not None), (None, None))
+        if main["lat"] is not None:
+            place = (main["lat"], main["lon"])
+        db.execute("UPDATE images SET taken_at = ?, lat = ?, lon = ? WHERE id = ?", (taken, *place, main["id"]))
         drop_unused_tags(db)
         bump_all_frames(db)
         image = image_dict(db, image_row(db, main["id"]))
@@ -2620,9 +2723,10 @@ def api_variant_separate(variant_id: int):
         tags = image_tags(db, row["id"])
         position = db.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM images").fetchone()[0]
         cur = db.execute(
-            "INSERT INTO images (filename, original_name, width, height, position, created_at, taken_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (v["filename"], row["original_name"], v["width"], v["height"], position, now(), row["taken_at"]),
+            "INSERT INTO images (filename, original_name, width, height, position, created_at, taken_at, "
+            "lat, lon) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (v["filename"], row["original_name"], v["width"], v["height"], position, now(), row["taken_at"],
+             row["lat"], row["lon"]),
         )
         if tags:
             add_image_tags(db, cur.lastrowid, tags)
