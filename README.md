@@ -38,10 +38,14 @@ update status are per frame.
   common formats (JPEG/PNG/WebP/GIF/BMP). The new photos are selected right
   after the upload so they can be tagged in one go. Files that are not images
   are skipped and named in the message.
-- **Frame firmware** (ESP32 frames, firmware 0.4.0 or newer) — upload a
-  `firmware.bin` built with the frame's own `config.h`; the frame installs it
-  over Wi-Fi when it next wakes up and the web app shows *Installed* or why
-  it failed. See `esp32-eink/README.md` in the app repository.
+- **Frame firmware** (ESP32 frames, firmware 0.4.0 or newer) — fetch the
+  latest *generic* firmware GitHub Actions built (with the GitHub token, like
+  the APK), or upload a *custom* `firmware.bin` built with the frame's own
+  `config.h`; the frame installs it over Wi-Fi when it next wakes up and the
+  web app shows *Installed* or why it failed. A generic firmware has no
+  settings of its own, so it is only offered to frames that report theirs
+  are stored in the frame (0.5.0 and newer); with *All ESP32 frames* older
+  ones are skipped. See `esp32-eink/README.md` in the app repository.
 - **On this day** — next to Shuffle: photos taken around today's date
   (±3 days) in earlier years get the slideshow to themselves, within its tag
   filter; on days without any the normal selection plays. Frames switch at
@@ -151,8 +155,9 @@ and combined again like any other.
 | PUT | `/api/frame/border` | `{color: "#rrggbb"}` → colour around a whole photo ("Whole photo, with a border"), per frame |
 | POST | `/api/images/taken` | `{image_ids: [], taken: "YYYY-MM-DD" or null}` → set or clear when photos were taken |
 | POST | `/api/firmware` | upload an ESP32 `firmware.bin` (multipart `file`; checked for the MemoryLink e-ink version marker) |
-| GET | `/api/firmware` | uploaded firmware files |
-| POST | `/api/frame/firmware` | `{sha256, all_frames}` → offer firmware to this ESP32 frame (or all); it installs it when it wakes up |
+| GET | `/api/firmware` | stored firmware files (`kind`: generic/custom, `source`: upload/github) |
+| POST | `/api/firmware/github` | fetch the latest `memorylink-esp32-eink-firmware` artifact (main branch) from GitHub and store it |
+| POST | `/api/frame/firmware` | `{sha256, all_frames}` → offer firmware to this ESP32 frame (or all); it installs it when it wakes up. Generic firmware: 400 for a frame without `settings=nvs`; with `all_frames` such frames are listed in `skipped` |
 | DELETE | `/api/frame/firmware` | stop offering firmware to this frame |
 | GET | `/firmware/{sha256}.bin` | the firmware file (frames download it from here) |
 | PUT | `/api/frame/dither` | `{method: "floyd-steinberg"\|"atkinson", saturation, contrast, autolevels}` → how photos are dithered for this e-ink frame |
@@ -191,7 +196,7 @@ and combined again like any other.
 | PUT | `/api/frame/orientation` | `{orientation}`: `auto`, `portrait` or `landscape` (locks the frame's screen) |
 | PUT | `/api/frame/display` | `{display_mode}`: `fill`, `fit`, `blur` or `pan` |
 | PUT | `/api/frame/blur` | older form: `{blur_background: bool}` → `blur` or `fit` |
-| POST | `/api/frame/heartbeat` | `?version_code=…&version_name=…&screen_width=…&screen_height=…&asleep=…` → mark frame alive and report its build, screen size and whether it sleeps |
+| POST | `/api/frame/heartbeat` | `?version_code=…&version_name=…&screen_width=…&screen_height=…&asleep=…` → mark frame alive and report its build, screen size and whether it sleeps; ESP32 frames add `settings=nvs` when their settings survive a firmware update (shown as `settings_in_nvs` in the frame state) |
 | POST | `/api/frame/restart` | increment the frame restart command id |
 | POST | `/api/frame/shown` | `{image_id}` → record which image the frame is actually displaying |
 | POST | `/api/edit/combine` | `{image_ids: []}` → 1080×1920 stack |

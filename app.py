@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import sys
@@ -105,7 +106,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 41
+SERVER_VERSION = 42
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -532,6 +533,10 @@ def init_db() -> None:
             db.execute("ALTER TABLE frame_state ADD COLUMN fw_status TEXT")
             db.execute("ALTER TABLE frame_state ADD COLUMN fw_message TEXT")
             db.execute("ALTER TABLE frame_state ADD COLUMN fw_at TEXT")
+        if "fw_settings" not in cols:
+            # Where an ESP32 frame keeps its settings: "nvs" (0.5.0 and
+            # newer, survive any firmware) or NULL (built into the firmware).
+            db.execute("ALTER TABLE frame_state ADD COLUMN fw_settings TEXT")
         if "on_this_day" not in cols:
             # Slideshow prefers photos taken around today's date in earlier years.
             db.execute("ALTER TABLE frame_state ADD COLUMN on_this_day INTEGER NOT NULL DEFAULT 0")
@@ -2939,17 +2944,30 @@ def border_color(state) -> str:
 
 # ---- firmware over the air (ESP32 frames) -----------------------------------
 #
-# The firmware is built with the frame's own config.h (Wi-Fi, server), so
-# it is uploaded here rather than fetched from CI. A .bin must be an ESP32
-# app image (first byte 0xE9) carrying the marker
-#   MemoryLinkFW:<version code>:<version name>:esp32-eink
-# (main.cpp), and fit an OTA slot (min_spiffs: 1,966,080 bytes). Pushed to a
+# A firmware is either "custom" (built with the frame's own config.h, so
+# uploaded here) or "generic" (no settings of its own, e.g. the one GitHub
+# Actions builds, fetched here with the GitHub token). A .bin must be an
+# ESP32 app image (first byte 0xE9) carrying the marker
+#   MemoryLinkFW:<version code>:<version name>:esp32-eink[:generic|custom]
+# (main.cpp; without the last field: custom, 0.4.x), and fit an OTA slot
+# (min_spiffs: 1,966,080 bytes). A generic firmware is only offered to
+# frames that report their settings are in NVS (0.5.0 and newer): an older
+# frame would lose its Wi-Fi and server settings with it. Pushed to a
 # frame, it is offered in /api/frame/current until the frame runs that
 # version (done) or reports failed; the frame installs it on waking up.
 
 FIRMWARE_DIR = DATA_DIR / "firmware"
 FIRMWARE_MAX_BYTES = 0x1E0000
-_FW_MARKER = re.compile(rb"MemoryLinkFW:(\d{1,9}):([0-9A-Za-z.+\-]{1,32}):([a-z0-9\-]{1,32})\x00")
+_FW_MARKER = re.compile(
+    rb"MemoryLinkFW:(\d{1,9}):([0-9A-Za-z.+\-]{1,32}):([a-z0-9\-]{1,32})(?::(generic|custom))?\x00"
+)
+FIRMWARE_ARTIFACT = "memorylink-esp32-eink-firmware"
+GENERIC_NEEDS_NVS = ("keeps its settings in its firmware (older than 0.5.0), so a generic firmware would "
+                     "lose its Wi-Fi and server settings: install a custom 0.5.0 or newer first")
+
+
+def settings_in_nvs(state) -> bool:
+    return state["fw_settings"] == "nvs"
 
 
 def firmware_info(sha256: str) -> dict | None:
@@ -2957,9 +2975,16 @@ def firmware_info(sha256: str) -> dict | None:
     if not re.fullmatch(r"[0-9a-f]{64}", sha256 or "") or not meta.is_file():
         return None
     try:
-        return json.loads(meta.read_text())
+        return firmware_defaults(json.loads(meta.read_text()))
     except ValueError:
         return None
+
+
+def firmware_defaults(info: dict) -> dict:
+    # Stored before server 42: uploaded custom builds.
+    info.setdefault("kind", "custom")
+    info.setdefault("source", "upload")
+    return info
 
 
 def firmware_offer(state) -> dict | None:
@@ -2969,7 +2994,7 @@ def firmware_offer(state) -> dict | None:
     if state["fw_status"] not in ("pending", "installing"):
         return None
     info = firmware_info(state["fw_sha256"])
-    if info is None:
+    if info is None or (info.get("kind") == "generic" and not settings_in_nvs(state)):
         return None
     return {
         "url": f"/firmware/{info['sha256']}.bin",
@@ -3000,16 +3025,14 @@ def firmware_list() -> list[dict]:
     items = []
     for meta in FIRMWARE_DIR.glob("*.json"):
         try:
-            items.append(json.loads(meta.read_text()))
+            items.append(firmware_defaults(json.loads(meta.read_text())))
         except ValueError:
             continue
     return sorted(items, key=lambda i: i.get("uploaded_at", ""), reverse=True)
 
 
-@app.post("/api/firmware")
-async def api_upload_firmware(file: UploadFile = File(...)):
-    """Store a firmware image for ESP32 frames (checked, by SHA-256)."""
-    data = await file.read(FIRMWARE_MAX_BYTES + 1)
+def store_firmware(data: bytes, name: str, source: str) -> dict:
+    """Check a firmware image and store it by SHA-256; returns its info."""
     if len(data) > FIRMWARE_MAX_BYTES:
         raise HTTPException(status_code=413, detail="Too large for an OTA slot (max 1,966,080 bytes)")
     if len(data) < 1024 or data[0] != 0xE9:
@@ -3025,7 +3048,9 @@ async def api_upload_firmware(file: UploadFile = File(...)):
         "version_code": int(m[1]),
         "version_name": m[2].decode(),
         "target": m[3].decode(),
-        "name": file.filename or "firmware.bin",
+        "kind": (m[4] or b"custom").decode(),
+        "source": source,
+        "name": name,
         "uploaded_at": now(),
     }
     FIRMWARE_DIR.mkdir(parents=True, exist_ok=True)
@@ -3033,6 +3058,62 @@ async def api_upload_firmware(file: UploadFile = File(...)):
     tmp.write_bytes(data)
     tmp.replace(FIRMWARE_DIR / f"{sha256}.bin")
     (FIRMWARE_DIR / f"{sha256}.json").write_text(json.dumps(info))
+    return info
+
+
+@app.post("/api/firmware")
+async def api_upload_firmware(file: UploadFile = File(...)):
+    """Store a firmware image for ESP32 frames (checked, by SHA-256)."""
+    data = await file.read(FIRMWARE_MAX_BYTES + 1)
+    return {"ok": True, "firmware": store_firmware(data, file.filename or "firmware.bin", "upload")}
+
+
+def latest_firmware_artifact(token: str) -> dict:
+    data = github_json(
+        f"{GITHUB_API}/repos/{GITHUB_REPO}/actions/artifacts?name={FIRMWARE_ARTIFACT}&per_page=50",
+        token,
+    )
+    best = None
+    for artifact in data.get("artifacts", []):
+        if artifact.get("expired") or artifact.get("name") != FIRMWARE_ARTIFACT:
+            continue
+        branch = (artifact.get("workflow_run") or {}).get("head_branch")
+        if branch and branch != "main":
+            continue
+        if best is None or (artifact.get("created_at") or "") > (best.get("created_at") or ""):
+            best = artifact
+    if best is None:
+        raise HTTPException(status_code=404, detail="No ESP32 firmware artifact found on GitHub")
+    return best
+
+
+@app.post("/api/firmware/github")
+def api_firmware_from_github():
+    """Fetch the firmware GitHub Actions built last (a generic one) and
+    store it like an uploaded one."""
+    token = github_token()
+    if token is None:
+        raise HTTPException(status_code=400, detail="No GitHub token configured")
+    artifact = latest_firmware_artifact(token)
+    download = DATA_DIR / f"github_fw_{secrets.token_hex(4)}.tmp"
+    try:
+        download_github_artifact(artifact, token, download)
+        data = None
+        if zipfile.is_zipfile(download):
+            with zipfile.ZipFile(download) as archive:
+                names = [n for n in archive.namelist() if n.lower().endswith(".bin")]
+                if names:
+                    entry = "firmware.bin" if "firmware.bin" in names else names[0]
+                    if archive.getinfo(entry).file_size > FIRMWARE_MAX_BYTES:
+                        raise HTTPException(status_code=413, detail="Firmware in artifact is too large")
+                    data = archive.read(entry)
+        if data is None:
+            raise HTTPException(status_code=502, detail="The artifact has no firmware.bin")
+    finally:
+        download.unlink(missing_ok=True)
+    run = artifact.get("workflow_run") or {}
+    sha = (run.get("head_sha") or "")[:7]
+    info = store_firmware(data, f"GitHub build {sha or artifact.get('id')}", "github")
     return {"ok": True, "firmware": info}
 
 
@@ -3062,21 +3143,28 @@ def api_push_firmware(req: FirmwarePushRequest, frame_id: str = FRAME_ID):
     info = firmware_info(req.sha256)
     if info is None:
         raise HTTPException(status_code=404, detail="Firmware not found")
+    generic = info.get("kind") == "generic"
+    skipped = []
     with db_conn() as db:
         if req.all_frames:
             states = [s for s in db.execute("SELECT * FROM frame_state").fetchall()
                       if frame_platform(s) == "esp32"]
+            if generic:
+                skipped = [s["id"] for s in states if not settings_in_nvs(s)]
+                states = [s for s in states if settings_in_nvs(s)]
         else:
             states = [ensure_frame(db, frame_id)]
             if frame_platform(states[0]) != "esp32":
                 raise HTTPException(status_code=400, detail="Firmware is for ESP32 frames")
+            if generic and not settings_in_nvs(states[0]):
+                raise HTTPException(status_code=400, detail="This frame " + GENERIC_NEEDS_NVS)
         for st in states:
             db.execute(
                 "UPDATE frame_state SET fw_sha256 = ?, fw_code = ?, fw_status = 'pending', "
                 "fw_message = NULL, fw_at = ?, version = version + 1 WHERE id = ?",
                 (info["sha256"], info["version_code"], now(), st["id"]),
             )
-    return {"ok": True, "frames": [s["id"] for s in states], "firmware": info}
+    return {"ok": True, "frames": [s["id"] for s in states], "skipped": skipped, "firmware": info}
 
 
 @app.delete("/api/frame/firmware")
@@ -3362,6 +3450,7 @@ def build_frame_state(frame_id: str = FRAME_ID) -> dict:
         "dither": dither_settings(state),
         "firmware": firmware_offer(state),
         "firmware_status": firmware_status(state),
+        "settings_in_nvs": settings_in_nvs(state),
         "orientation": orientation_lock(state),
         "screen": screen_dict(state),
         "sleep": sleep_dict(state),
@@ -3766,6 +3855,7 @@ def api_frame_status(frame_id: str = FRAME_ID):
         "shown_image_id": state["shown_image_id"],
         "shown_at": state["shown_at"],
         "firmware_status": firmware_status(state),
+        "settings_in_nvs": settings_in_nvs(state),
         "last_seen_at": state["last_seen_at"],
         "restart_id": state["restart_id"],
         **presence_fields(state),
@@ -3809,6 +3899,7 @@ def api_frame_heartbeat(
     checkin_at: str | None = None,
     fw_status: str | None = None,
     fw_error: str | None = None,
+    settings: str | None = None,
 ):
     """Mark the frame as alive; called on every poll (and when it turns).
 
@@ -3833,6 +3924,10 @@ def api_frame_heartbeat(
                 if re.fullmatch(r"#[0-9a-fA-F]{6}", c.strip())
             ][:256]
             kind_updates["display_colors"] = json.dumps(colors) if colors else None
+        # ESP32 frames from 0.5.0 keep their settings in NVS and say so;
+        # an older (or downgraded) one doesn't.
+        if (platform or "").strip().lower() == "esp32":
+            kind_updates["fw_settings"] = "nvs" if settings == "nvs" else None
         if device_model is not None:
             kind_updates["device_model"] = device_model.strip()[:80] or None
         if os_version is not None:

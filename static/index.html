@@ -657,11 +657,15 @@
     <div class="body">
       <div id="fwRunning" class="muted"></div>
       <div id="fwStatus"></div>
-      <div class="hint">Build the firmware with your own <code>config.h</code> (<code>pio run</code>) and upload
-        <code>.pio/build/esp32dev/firmware.bin</code> here. The frame installs it when it next wakes up and restarts
-        with it. Needs firmware 0.4.0 or newer on the frame (flashed once over USB, for the new partition table).</div>
+      <div id="fwSettings" class="muted"></div>
+      <div class="hint">Fetch the latest firmware GitHub built (generic: it uses the settings stored in the
+        frame), or build one with your own <code>config.h</code> (<code>pio run</code>) and upload
+        <code>.pio/build/esp32dev/firmware.bin</code>. The frame installs it when it next wakes up and restarts
+        with it. Needs firmware 0.4.0 or newer on the frame (flashed once over USB, for the new partition table);
+        a generic firmware needs 0.5.0 or newer.</div>
       <label class="check"><input id="fwAllFrames" type="checkbox"> All ESP32 frames, not only this one</label>
       <div class="row">
+        <button id="fwGithubBtn" type="button">Fetch latest from GitHub</button>
         <label class="btn">Upload firmware.bin…<input id="fwInput" type="file" accept=".bin,application/octet-stream" hidden></label>
         <button id="fwCancelBtn" class="danger" type="button" hidden>Stop offering</button>
       </div>
@@ -1412,6 +1416,7 @@ async function loadFrameState() {
     setDisplayModeRadio(data.display_mode || (data.blur_background ? "blur" : "fit"));
     setBorderColor(data.border_color || "#000000");
     renderFirmwareStatus(data.firmware_status);
+    renderFirmwareSettings(data.settings_in_nvs);
     loadFirmwareList();
     einkState = { dither: data.dither || null, mode: data.display_mode, border: data.border_color };
     savedDither = data.dither ? Object.assign({}, data.dither) : null;
@@ -1442,6 +1447,7 @@ async function refreshStatus() {
   if (id !== currentFrameId || token !== frameLoadToken || !frame) return;
   applyFrameInfo(data);
   if ("firmware_status" in data) renderFirmwareStatus(data.firmware_status);
+  if ("settings_in_nvs" in data) renderFirmwareSettings(data.settings_in_nvs);
   if (data.kind) applyFrameKind(data.kind);
   const next = data.shown_image_id ?? null;
   const nextOnline = !!data.online;
@@ -2667,9 +2673,19 @@ function renderFirmwareStatus(st) {
   }[st.status] || "";
 }
 
+let frameSettingsInNvs = false;
+function renderFirmwareSettings(nvs) {
+  frameSettingsInNvs = !!nvs;
+  $("#fwSettings").textContent = nvs
+    ? "Its settings are stored in the frame: generic and custom firmware both work."
+    : "Its settings are built into its firmware (older than 0.5.0): only custom firmware for now.";
+  renderFirmwareList();
+}
+
 function renderFirmwareList() {
   $("#fwList").innerHTML = firmwareFiles.slice(0, 5).map((f) =>
     '<div class="row fw-item"><span><b>' + escapeHtml(f.version_name) + "</b> (code " + f.version_code + ") · " +
+    (f.kind === "generic" ? "generic" : "custom") + (f.source === "github" ? " from GitHub" : "") + " · " +
     Math.round(f.size / 1024) + " KB · " + new Date(f.uploaded_at).toLocaleDateString() + "</span>" +
     '<span class="spacer"></span><button data-sha="' + f.sha256 + '" class="small" type="button">Install</button></div>'
   ).join("");
@@ -2687,12 +2703,23 @@ async function pushFirmware(sha) {
   const all = $("#fwAllFrames").checked;
   const f = firmwareFiles.find((x) => x.sha256 === sha);
   const who = all ? "every ESP32 frame" : "“" + (currentFrameName() || currentFrameId) + "”";
+  const generic = f.kind === "generic";
+  if (generic && !all && !frameSettingsInNvs) {
+    toast("This frame keeps its settings in its firmware (older than 0.5.0): install a custom 0.5.0 or newer " +
+      "first, or it would lose its Wi-Fi and server settings", "error");
+    return;
+  }
   if (!confirm("Install firmware " + f.version_name + " (code " + f.version_code + ") on " + who + "?\n\n" +
-      "It installs when the frame next wakes up, then the frame restarts. If the new firmware can't reach " +
-      "the server (wrong Wi-Fi or server settings in its config.h), the frame needs a USB cable again.")) return;
+      "It installs when the frame next wakes up, then the frame restarts. " +
+      (generic
+        ? "It uses the settings stored in the frame" + (all ? "; frames older than 0.5.0 are skipped." : ".")
+        : "If the new firmware can't reach the server (wrong Wi-Fi or server settings in its config.h), the " +
+          "frame needs a USB cable again."))) return;
   try {
     const data = await sendJson(withFrame("/api/frame/firmware"), "POST", { sha256: sha, all_frames: all });
-    toast("Firmware " + f.version_name + " offered to " + plural(data.frames.length, "frame"), "ok");
+    toast("Firmware " + f.version_name + " offered to " + plural(data.frames.length, "frame") +
+      (data.skipped && data.skipped.length ? " (" + plural(data.skipped.length, "older frame") + " skipped)" : ""),
+      "ok");
     loadFrameState();
   } catch (err) {
     toast("Could not offer the firmware: " + err.message, "error");
@@ -2712,6 +2739,22 @@ $("#fwInput").addEventListener("change", async (e) => {
     pushFirmware(data.firmware.sha256);
   } catch (err) {
     toast("Could not upload the firmware: " + err.message, "error");
+  }
+});
+$("#fwGithubBtn").addEventListener("click", async () => {
+  const btn = $("#fwGithubBtn");
+  btn.disabled = true;
+  btn.textContent = "Fetching…";
+  try {
+    const data = await api("/api/firmware/github", { method: "POST" });
+    await loadFirmwareList();
+    toast("Fetched firmware " + data.firmware.version_name + " (code " + data.firmware.version_code + ")", "ok");
+    pushFirmware(data.firmware.sha256);
+  } catch (err) {
+    toast("Could not fetch the firmware: " + err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Fetch latest from GitHub";
   }
 });
 $("#fwList").addEventListener("click", (e) => {
