@@ -41,7 +41,7 @@ from pathlib import Path
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -106,7 +106,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 43
+SERVER_VERSION = 44
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -398,6 +398,10 @@ def init_db() -> None:
                 found = date_from_name(r["original_name"])
                 if found:
                     db.execute("UPDATE images SET taken_at = ? WHERE id = ?", (found, r["id"]))
+        if "caption" not in img_cols:
+            # A line of text for the photo, set in the web app; frames can
+            # show it.
+            db.execute("ALTER TABLE images ADD COLUMN caption TEXT")
         if "lat" not in img_cols:
             # Where the photo was taken (degrees, WGS 84): from EXIF GPS at
             # upload or set in the web app. Stored files carry no EXIF.
@@ -406,6 +410,8 @@ def init_db() -> None:
         del_cols = {r["name"] for r in db.execute("PRAGMA table_info(deleted_images)").fetchall()}
         if "taken_at" not in del_cols:
             db.execute("ALTER TABLE deleted_images ADD COLUMN taken_at TEXT")
+        if "caption" not in del_cols:
+            db.execute("ALTER TABLE deleted_images ADD COLUMN caption TEXT")
         if "lat" not in del_cols:
             db.execute("ALTER TABLE deleted_images ADD COLUMN lat REAL")
             db.execute("ALTER TABLE deleted_images ADD COLUMN lon REAL")
@@ -541,6 +547,10 @@ def init_db() -> None:
             db.execute("ALTER TABLE frame_state ADD COLUMN fw_status TEXT")
             db.execute("ALTER TABLE frame_state ADD COLUMN fw_message TEXT")
             db.execute("ALTER TABLE frame_state ADD COLUMN fw_at TEXT")
+        if "show_captions" not in cols:
+            # Show photo captions on the frame (Android: over the photo;
+            # e-ink: drawn into the picture by the server).
+            db.execute("ALTER TABLE frame_state ADD COLUMN show_captions INTEGER NOT NULL DEFAULT 0")
         if "fw_settings" not in cols:
             # Where an ESP32 frame keeps its settings: "nvs" (0.5.0 and
             # newer, survive any firmware) or NULL (built into the firmware).
@@ -726,6 +736,8 @@ def frame_features(state) -> dict:
         "firmware_updates": frame_platform(state) == "esp32",
         # A slow pan needs a screen that redraws smoothly: not e-ink.
         "panning": frame_display_type(state) != "eink",
+        # Captions on the frame: Android draws them, e-ink gets them drawn in.
+        "captions": frame_platform(state) == "android" or frame_display_type(state) == "eink",
     }
 
 
@@ -1063,6 +1075,7 @@ def image_dict(db, row, tags: list[str] | None = None, variants=None) -> dict:
         "created_at": row["created_at"],
         "taken": row["taken_at"] if "taken_at" in row.keys() else None,
         "location": location_dict(row),
+        "caption": row["caption"] if "caption" in row.keys() else None,
         "tags": tags,
         # Other versions (shapes) of this photo; frames get the best fit.
         "variants": [variant_dict(v) for v in variants],
@@ -2334,11 +2347,11 @@ def move_to_deleted(image_id: int, user: str) -> None:
         db.execute(
             "INSERT OR REPLACE INTO deleted_images (id, filename, original_name, width, "
             "height, position, created_at, tags, deleted_by, folder, deleted_at, variants, taken_at, "
-            "lat, lon) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "lat, lon, caption) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 row["id"], filename, row["original_name"], row["width"], row["height"],
                 row["position"], row["created_at"], json.dumps(tags), user, folder, now(),
-                json.dumps(kept_variants), row["taken_at"], row["lat"], row["lon"],
+                json.dumps(kept_variants), row["taken_at"], row["lat"], row["lon"], row["caption"],
             ),
         )
         forget_image(db, image_id)
@@ -2429,10 +2442,10 @@ def api_deleted_restore(deleted_id: int):
             image_id = None  # the id was reused somehow; take a new one
         cur = db.execute(
             "INSERT INTO images (id, filename, original_name, width, height, position, "
-            "created_at, taken_at, lat, lon) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "created_at, taken_at, lat, lon, caption) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 image_id, filename, row["original_name"], row["width"], row["height"],
-                row["position"], row["created_at"], row["taken_at"], row["lat"], row["lon"],
+                row["position"], row["created_at"], row["taken_at"], row["lat"], row["lon"], row["caption"],
             ),
         )
         tags = json.loads(row["tags"] or "[]")
@@ -2572,6 +2585,30 @@ def api_set_taken(req: TakenRequest):
     return {"ok": True, "taken": taken, "image_ids": req.image_ids}
 
 
+CAPTION_MAX = 200
+
+
+class CaptionRequest(BaseModel):
+    image_ids: list[int]
+    caption: str | None = None  # None/"" to clear
+
+
+def clean_caption(text: str | None) -> str | None:
+    text = re.sub(r"\s+", " ", text or "").strip()
+    return text[:CAPTION_MAX].rstrip() or None
+
+
+@app.post("/api/images/caption")
+def api_set_caption(req: CaptionRequest):
+    """Set (or clear) the caption of photos (one line, at most 200 characters)."""
+    caption = clean_caption(req.caption)
+    with db_conn() as db:
+        for image_id in req.image_ids:
+            db.execute("UPDATE images SET caption = ? WHERE id = ?", (caption, image_id))
+        bump_all_frames(db)
+    return {"ok": True, "caption": caption, "image_ids": req.image_ids}
+
+
 class LocationRequest(BaseModel):
     image_ids: list[int]
     location: str | None = None  # "lat, lon" or a map link; None/"" to clear
@@ -2686,7 +2723,9 @@ def api_merge_versions(req: MergeVersionsRequest):
         place = next(((r["lat"], r["lon"]) for r in rows if r["lat"] is not None), (None, None))
         if main["lat"] is not None:
             place = (main["lat"], main["lon"])
-        db.execute("UPDATE images SET taken_at = ?, lat = ?, lon = ? WHERE id = ?", (taken, *place, main["id"]))
+        caption = main["caption"] or next((r["caption"] for r in rows if r["caption"]), None)
+        db.execute("UPDATE images SET taken_at = ?, lat = ?, lon = ?, caption = ? WHERE id = ?",
+                   (taken, *place, caption, main["id"]))
         drop_unused_tags(db)
         bump_all_frames(db)
         image = image_dict(db, image_row(db, main["id"]))
@@ -2724,9 +2763,9 @@ def api_variant_separate(variant_id: int):
         position = db.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM images").fetchone()[0]
         cur = db.execute(
             "INSERT INTO images (filename, original_name, width, height, position, created_at, taken_at, "
-            "lat, lon) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "lat, lon, caption) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (v["filename"], row["original_name"], v["width"], v["height"], position, now(), row["taken_at"],
-             row["lat"], row["lon"]),
+             row["lat"], row["lon"], row["caption"]),
         )
         if tags:
             add_image_tags(db, cur.lastrowid, tags)
@@ -3004,6 +3043,22 @@ def api_set_clock(req: ClockRequest, frame_id: str = FRAME_ID):
             (1 if req.show_clock else 0, state["id"]),
         )
     return {"ok": True, "show_clock": req.show_clock}
+
+
+class CaptionsRequest(BaseModel):
+    show_captions: bool
+
+
+@app.put("/api/frame/captions")
+def api_set_captions(req: CaptionsRequest, frame_id: str = FRAME_ID):
+    """Show photo captions on this frame."""
+    with db_conn() as db:
+        state = ensure_frame(db, frame_id)
+        db.execute(
+            "UPDATE frame_state SET show_captions = ?, version = version + 1 WHERE id = ?",
+            (1 if req.show_captions else 0, state["id"]),
+        )
+    return {"ok": True, "show_captions": req.show_captions}
 
 
 class BlurRequest(BaseModel):
@@ -3492,11 +3547,12 @@ def build_frame_state(frame_id: str = FRAME_ID) -> dict:
         rows_by_id = {}
         library = []
         for r in db.execute(
-            "SELECT id, filename, width, height FROM images ORDER BY position IS NULL, position, id DESC"
+            "SELECT id, filename, width, height, caption FROM images "
+            "ORDER BY position IS NULL, position, id DESC"
         ).fetchall():
             rows_by_id[r["id"]] = r
             library.append({"id": r["id"], "url": f"/images/{r['filename']}",
-                            "tags": tag_map.get(r["id"], [])})
+                            "tags": tag_map.get(r["id"], []), "caption": r["caption"]})
 
     mode = state["mode"]
     single = None
@@ -3548,6 +3604,7 @@ def build_frame_state(frame_id: str = FRAME_ID) -> dict:
         "random": bool(state["random"]),
         "on_this_day": bool(state["on_this_day"]),
         "show_clock": bool(state["show_clock"]),
+        "show_captions": bool(state["show_captions"]),
         "blur_background": display_mode(state) == "blur",
         "display_mode": display_mode(state),
         "border_color": border_color(state),
@@ -3715,17 +3772,83 @@ def dithered_image(source: Path, width: int, height: int, mode: str, colors: lis
     return img.quantize(palette=pal_img, dither=Image.Dither.FLOYDSTEINBERG)
 
 
+CAPTION_FONTS = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+)
+
+
+def caption_font(size: int):
+    for path in CAPTION_FONTS:
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            continue
+    return ImageFont.load_default(size)
+
+
+def wrap_caption(draw, text: str, font, width: int, max_lines: int = 2) -> list[str]:
+    """The caption in lines that fit, at most max_lines (the last one cut
+    short with an ellipsis if needed)."""
+    lines: list[str] = []
+    words = text.split(" ")
+    while words and len(lines) < max_lines:
+        line = words.pop(0)
+        while words and draw.textlength(line + " " + words[0], font=font) <= width:
+            line += " " + words.pop(0)
+        if draw.textlength(line, font=font) > width:  # one very long word: break it
+            cut = len(line) - 1
+            while cut > 1 and draw.textlength(line[:cut], font=font) > width:
+                cut -= 1
+            words.insert(0, line[cut:])
+            line = line[:cut]
+        lines.append(line)
+    if words:
+        last = lines[-1]
+        while last and draw.textlength(last + "…", font=font) > width:
+            last = last[:-1]
+        lines[-1] = last.rstrip() + "…"
+    return lines
+
+
+def draw_caption(image: Image.Image, caption: str, colors: list[str]) -> None:
+    """Draw a caption into a dithered e-ink picture (palette image): a strip
+    of the panel's lightest colour along the bottom with the text in its
+    darkest, undithered so it stays sharp."""
+    def lightness(c):
+        r, g, b = int(c[1:3], 16), int(c[3:5], 16), int(c[5:7], 16)
+        return 0.299 * r + 0.587 * g + 0.114 * b
+    order = sorted(range(len(colors)), key=lambda i: lightness(colors[i]))
+    dark, light = order[0], order[-1]
+    w, h = image.size
+    size = max(12, round(min(w, h) / 24))
+    font = caption_font(size)
+    draw = ImageDraw.Draw(image)
+    pad = round(size * 0.6)
+    lines = wrap_caption(draw, caption, font, w - 2 * pad)
+    line_h = round(size * 1.25)
+    strip = len(lines) * line_h + 2 * pad - (line_h - size)
+    draw.rectangle((0, h - strip, w, h), fill=light)
+    y = h - strip + pad
+    for line in lines:
+        x = (w - draw.textlength(line, font=font)) / 2
+        draw.text((x, y), line, font=font, fill=dark)
+        y += line_h
+
+
 def eink_picture(state, image_id: int, settings: dict | None = None) -> Path:
     """The cached dithered picture of a photo for an e-ink frame (made if
     needed): the version that fits best, the frame's size, display mode,
     border, palette and dither settings (or the settings given)."""
     with db_conn() as db:
         row = db.execute(
-            "SELECT filename, width, height FROM images WHERE id = ?", (image_id,)
+            "SELECT filename, width, height, caption FROM images WHERE id = ?", (image_id,)
         ).fetchone()
         variants = image_variants(db, image_id) if row is not None else []
     if row is None:
         raise HTTPException(status_code=404, detail="Image not found")
+    caption = row["caption"] if state["show_captions"] else None
     kind = frame_kind(state)
     screen = screen_dict(state)
     if kind["display_type"] != "eink" or not screen:
@@ -3742,10 +3865,13 @@ def eink_picture(state, image_id: int, settings: dict | None = None) -> Path:
     border = border_color(state)
     # The border colour is part of a "fit" picture, so of its name.
     mode_part = f"fit{border[1:]}" if mode == "fit" else mode
-    path = DITHERED_DIR / f"{stem}_{width}x{height}_{mode_part}_{key}{dither_key(settings)}.png"
+    caption_part = "_c" + hashlib.sha1(caption.encode()).hexdigest()[:8] if caption else ""
+    path = DITHERED_DIR / f"{stem}_{width}x{height}_{mode_part}_{key}{dither_key(settings)}{caption_part}.png"
     if not path.is_file():
         DITHERED_DIR.mkdir(parents=True, exist_ok=True)
         image = dithered_image(DATA_DIR / filename, width, height, mode, colors, border, settings)
+        if caption:
+            draw_caption(image, caption, colors)
         tmp = path.with_suffix(".part")
         image.save(tmp, "PNG", optimize=True)
         tmp.replace(path)

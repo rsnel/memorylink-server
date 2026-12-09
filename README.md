@@ -46,6 +46,12 @@ update status are per frame.
   settings of its own, so it is only offered to frames that report theirs
   are stored in the frame (0.5.0 and newer); with *All ESP32 frames* older
   ones are skipped. See `esp32-eink/README.md` in the app repository.
+- **Captions** — a line of text per photo (at most 200 characters), set for
+  the selected photos with **Caption…** and shown on the card. With *Show
+  captions* in a frame's settings the frame shows it: the Android app over
+  the bottom of the photo (app 1.12 or newer), an e-ink frame drawn into its
+  picture by the server, in a strip of the panel's lightest colour, sharp
+  and undithered (two lines at most).
 - **Where a photo was taken** — read from the EXIF GPS block at upload
   (the stored copy carries no EXIF, so the position isn't passed on to
   frames as a file). Shown under the photo as a link to OpenStreetMap; set
@@ -160,6 +166,8 @@ and combined again like any other.
 | POST | `/api/variants/{id}/separate` | make a version a photo of its own (same tags) |
 | DELETE | `/api/variants/{id}` | delete one version |
 | PUT | `/api/frame/border` | `{color: "#rrggbb"}` → colour around a whole photo ("Whole photo, with a border"), per frame |
+| POST | `/api/images/caption` | `{image_ids: [], caption: "…" or null}` → set or clear the caption (one line, ≤ 200 characters) |
+| PUT | `/api/frame/captions` | `{show_captions}` → show captions on this frame |
 | POST | `/api/images/location` | `{image_ids: [], location: "lat, lon" or a map link or null}` → set or clear where photos were taken (`location` in the photo list) |
 | POST | `/api/images/taken` | `{image_ids: [], taken: "YYYY-MM-DD" or null}` → set or clear when photos were taken |
 | POST | `/api/firmware` | upload an ESP32 `firmware.bin` (multipart `file`; checked for the MemoryLink e-ink version marker) |

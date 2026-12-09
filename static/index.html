@@ -232,6 +232,8 @@
   .version .row button { padding: 4px 8px; font-size: 12px; }
   .meta { padding: 9px 12px 4px; }
   .meta .name { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .meta .caption { font-size: 13px; font-style: italic; margin-top: 2px; overflow: hidden;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
   .meta .dims { font-size: 12px; color: var(--muted); margin-top: 1px; }
   .meta .dims a.place { color: inherit; text-decoration: underline dotted; }
   .tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 7px; align-items: center; }
@@ -464,6 +466,7 @@
     <button id="combineBtn" type="button" title="Stack the selected photos into one 1080×1920 portrait">Combine into portrait</button>
     <button id="fitBtn" type="button" title="Crop one photo to fill the 1080×1920 frame">Crop to portrait</button>
     <button id="setDateBtn" type="button" title="Set when the selected photos were taken (used by “On this day”)">Set date…</button>
+    <button id="setCaptionBtn" type="button" title="A line of text for the selected photos, shown on frames with “Show captions”">Caption…</button>
     <button id="setPlaceBtn" type="button" title="Set where the selected photos were taken: “52.3731, 4.8922” or a map link">Set place…</button>
     <button id="mergeVersionsBtn" type="button" title="The selected photos are the same picture in different shapes: make them one photo, so every frame gets the shape that fits it best">Make one photo (versions)</button>
     <span class="spacer"></span>
@@ -507,6 +510,7 @@
     <summary>Display</summary>
     <div class="body">
       <label class="check" data-feature="clock"><input id="showClock" type="checkbox"> Show clock and date</label>
+      <label class="check" data-feature="captions" title="Set a photo's caption with “Caption…” in the gallery"><input id="showCaptions" type="checkbox"> Show captions</label>
       <div data-feature="orientation">
       <div>Screen orientation</div>
       <div id="orientationModes" class="list" role="radiogroup" aria-label="Screen orientation">
@@ -982,6 +986,7 @@ function cardHtml(img) {
         '" loading="lazy" alt=""></div>' +
     '<div class="meta">' +
       '<div class="name" title="' + escapeHtml(img.name) + '">' + escapeHtml(img.name || "untitled") + "</div>" +
+      (img.caption ? '<div class="caption" title="' + escapeHtml(img.caption) + '">' + escapeHtml(img.caption) + "</div>" : "") +
       '<div class="dims">' + shown.width + "×" + shown.height +
         (nVersions > 1 ? " · " + (shown.id === null ? "main" : "other") + " version" : "") +
         (img.taken ? ' · <span title="Taken">' + takenName(img.taken) + "</span>" : "") +
@@ -1064,6 +1069,7 @@ function renderSelection() {
   $("#mergeVersionsBtn").disabled = n < 2;
   $("#setDateBtn").disabled = n < 1;
   $("#setPlaceBtn").disabled = n < 1;
+  $("#setCaptionBtn").disabled = n < 1;
   $("#combineBtn").disabled = n > 12;
   $("#bulkDeleteBtn").textContent = "Delete " + plural(n, "photo");
 }
@@ -1418,6 +1424,7 @@ async function loadFrameState() {
     frameCheckinAt = data.checkin_at || null;
     updateFrameStatus();
     $("#showClock").checked = !!data.show_clock;
+    $("#showCaptions").checked = !!data.show_captions;
     setDisplayModeRadio(data.display_mode || (data.blur_background ? "blur" : "fit"));
     setBorderColor(data.border_color || "#000000");
     renderFirmwareStatus(data.firmware_status);
@@ -2116,6 +2123,15 @@ $("#showClock").addEventListener("change", (e) => {
   }
   saveToggle(e.target, withFrame("/api/frame/clock"), "show_clock", "Clock shown", "Clock hidden");
 });
+$("#showCaptions").addEventListener("change", (e) => {
+  if (!currentFrameId) {
+    e.target.checked = !e.target.checked;
+    toast("No frame selected", "error");
+    return;
+  }
+  saveToggle(e.target, withFrame("/api/frame/captions"), "show_captions", "Captions shown", "Captions hidden")
+    .then(() => renderAll());  // e-ink previews change
+});
 const isLandscape = (screen) => !!screen && screen.width > screen.height;
 
 /** Draw the gallery in the shape of the frame's screen. */
@@ -2654,6 +2670,25 @@ $("#setDateBtn").addEventListener("click", async () => {
   }
 });
 
+// ---- captions: a line of text per photo; frames show it when asked ----
+$("#setCaptionBtn").addEventListener("click", async () => {
+  const ids = images.map((i) => i.id).filter((id) => selected.has(id));
+  if (!ids.length) return;
+  const first = images.find((i) => i.id === ids[0]);
+  const answer = prompt("Caption for " + (ids.length > 1 ? "these " + ids.length + " photos" : "this photo") +
+    " (at most 200 characters; empty to clear):", first.caption || "");
+  if (answer === null) return;
+  try {
+    const data = await sendJson("/api/images/caption", "POST", { image_ids: ids, caption: answer });
+    for (const img of images) if (ids.includes(img.id)) img.caption = data.caption;
+    renderAll();
+    await syncVersion();
+    toast(data.caption ? "Caption set" : "Caption cleared", "ok");
+  } catch (err) {
+    toast("Could not set the caption: " + err.message, "error");
+  }
+});
+
 // ---- where photos were taken: from EXIF GPS at upload, or set here ----
 function placeName(loc) {
   return loc.lat.toFixed(5) + ", " + loc.lon.toFixed(5);
@@ -2848,6 +2883,13 @@ function einkKey() {
 
 function einkPreviewUrl(imageId, dither) {
   let url = withFrame("/api/frame/preview/" + imageId) + "&k=" + einkKey();
+  // A caption drawn in changes the picture: part of the (cache) URL.
+  const img = images.find((i) => i.id === imageId);
+  if ($("#showCaptions").checked && img && img.caption) {
+    let h = 0;
+    for (const ch of img.caption) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+    url += "&c=" + h.toString(36);
+  }
   if (dither) {
     url += "&method=" + dither.method + "&saturation=" + dither.saturation +
       "&contrast=" + dither.contrast + "&autolevels=" + dither.autolevels;
