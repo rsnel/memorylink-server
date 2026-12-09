@@ -360,6 +360,14 @@
   .bt-row .bt-name { font-weight: 500; }
   .bt-row .bt-meta { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .list { display: flex; flex-direction: column; gap: 6px; }
+  .eink-grid { display: flex; flex-direction: column; gap: 12px; margin-top: 8px; }
+  .eink-controls { display: flex; flex-direction: column; gap: 6px; }
+  .eink-controls input[type=range] { width: 100%; }
+  .eink-preview { order: -1; display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  .eink-preview img { max-width: 100%; max-height: 300px; min-height: 120px; object-fit: contain; background: #000; border-radius: 4px; }
+  .eink-preview .row { justify-content: center; gap: 8px; flex-wrap: nowrap; }
+  #ditherPreviewName { font-size: 12px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #einkPreviewBtn[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
   .border-row { margin: -2px 0 2px 26px; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 13px; color: var(--muted); }
   .border-row select { width: auto; }
   .border-row input[type=color] { width: 34px; height: 28px; padding: 0 2px; border-radius: 6px; cursor: pointer; }
@@ -429,6 +437,8 @@
   <button id="selectNoneBtn" class="link" type="button" hidden>Select none</button>
   <button id="selectUntaggedBtn" class="link" type="button" hidden>Select untagged</button>
   <button id="turnBtn" class="small" type="button" hidden></button>
+  <button id="einkPreviewBtn" class="small" type="button" data-feature="dithered_images"
+    aria-pressed="false" title="Show the photos as this e-ink frame shows them">E-ink preview</button>
   <span class="spacer"></span>
   <span class="hint">Click a photo to select it (Shift for a range) · drag to change the order</span>
 </div>
@@ -529,6 +539,44 @@
         <div class="hint">None ticked means all of them are used.</div>
       </div>
       <div id="transitionPanel" class="grid2"></div>
+      </div>
+    </div>
+  </details>
+
+  <details id="einkSection" data-feature="dithered_images" open>
+    <summary>E-ink picture</summary>
+    <div class="body">
+      <div class="hint">The panel has only a few colours: the server mixes them in fine dot patterns (dithering).
+        Try settings on a photo here; the frame uses them once you save.</div>
+      <div class="eink-grid">
+        <div class="eink-controls">
+          <label for="ditherMethod">Method</label>
+          <select id="ditherMethod">
+            <option value="floyd-steinberg">Floyd–Steinberg: fine, natural</option>
+            <option value="atkinson">Atkinson: crisper, calmer flat areas</option>
+          </select>
+          <label for="ditherSaturation">Colour <span id="ditherSaturationVal" class="muted"></span></label>
+          <input id="ditherSaturation" type="range" min="0.5" max="2.5" step="0.05">
+          <label for="ditherContrast">Contrast <span id="ditherContrastVal" class="muted"></span></label>
+          <input id="ditherContrast" type="range" min="0.5" max="2" step="0.05">
+          <label class="check"><input id="ditherAutolevels" type="checkbox"> Auto levels (stretch dark photos)</label>
+          <div class="row">
+            <button id="ditherSaveBtn" type="button" class="primary" disabled>Save for this frame</button>
+            <button id="ditherResetBtn" type="button" disabled>Back to saved</button>
+          </div>
+          <div class="row">
+            <button id="ditherDefaultsBtn" class="link" type="button">Defaults</button>
+            <button id="ditherLivelyBtn" class="link" type="button">Lively (more colour and contrast)</button>
+          </div>
+        </div>
+        <div class="eink-preview">
+          <img id="ditherPreview" alt="Preview of the photo on the e-ink frame">
+          <div class="row">
+            <button id="ditherPrevBtn" class="small" type="button" title="Previous photo">◀</button>
+            <span id="ditherPreviewName" class="muted"></span>
+            <button id="ditherNextBtn" class="small" type="button" title="Next photo">▶</button>
+          </div>
+        </div>
       </div>
     </div>
   </details>
@@ -902,7 +950,8 @@ function cardHtml(img) {
       '<span class="mark">✓</span>' +
       (nVersions > 1 ? '<button class="versions-badge" data-act="versions" type="button" title="This photo has ' +
         nVersions + ' versions (shapes); each frame gets the one that fits it best">' + nVersions + " versions</button>" : "") +
-      '<img src="' + shown.thumb + '" loading="lazy" alt=""></div>' +
+      '<img src="' + (einkPreview && frameHas("dithered_images") ? einkPreviewUrl(img.id) : shown.thumb) +
+        '" loading="lazy" alt=""></div>' +
     '<div class="meta">' +
       '<div class="name" title="' + escapeHtml(img.name) + '">' + escapeHtml(img.name || "untitled") + "</div>" +
       '<div class="dims">' + shown.width + "×" + shown.height +
@@ -1327,6 +1376,9 @@ async function loadFrameState() {
     $("#showClock").checked = !!data.show_clock;
     setDisplayModeRadio(data.display_mode || (data.blur_background ? "blur" : "fit"));
     setBorderColor(data.border_color || "#000000");
+    einkState = { dither: data.dither || null, mode: data.display_mode, border: data.border_color };
+    savedDither = data.dither ? Object.assign({}, data.dither) : null;
+    if (savedDither) setDitherControls(savedDither);
     lastSavedBorder = borderColor;
     setOrientationRadio(data.orientation || "auto");
     frameAsleep = data.asleep ?? null;
@@ -1408,6 +1460,7 @@ async function loadImages(quiet) {
     const data = await api("/api/images");
     images = data.images;
     renderAll();
+    renderDitherPreview();
   } catch (e) {
     if (!quiet) toast("Could not load the photos: " + e.message, "error");
   }
@@ -2142,6 +2195,7 @@ async function saveBorderColor(hex, keepCustom) {
   try {
     const data = await sendJson(withFrame("/api/frame/border"), "PUT", { color: color });
     lastSavedBorder = data.border_color;
+    if (einkState) { einkState.border = data.border_color; einkChanged(); }
     await syncVersion();
     const fit = document.querySelector('input[name="displayMode"][value="fit"]');
     toast("Border colour " + data.border_color + (fit.checked ? "" : " (used with “Whole photo, with a border”)"), "ok");
@@ -2178,6 +2232,7 @@ $("#displayModes").addEventListener("change", async (e) => {
   }
   try {
     await sendJson(withFrame("/api/frame/display"), "PUT", { display_mode: input.value });
+    if (einkState) { einkState.mode = input.value; einkChanged(); }
     toast("Display: " + input.parentElement.textContent.trim(), "ok");
   } catch (err) {
     toast("Could not change the display: " + err.message, "error");
@@ -2498,6 +2553,129 @@ $("#openTrashBtn").addEventListener("click", async () => {
 $("#closeTrashBtn").addEventListener("click", () => { $("#trash").hidden = true; });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("#trash").hidden) $("#trash").hidden = true;
+});
+
+// ---- e-ink picture: dither settings and previews ----
+// The server dithers photos for e-ink frames; these try settings out on one
+// photo (a preview made by the server) and save them for the frame. The
+// gallery can show every photo as the e-ink frame shows it.
+const DITHER_DEFAULTS = { method: "floyd-steinberg", saturation: 1.0, contrast: 1.0, autolevels: false };
+const DITHER_LIVELY = { method: "floyd-steinberg", saturation: 1.3, contrast: 1.1, autolevels: true };
+let savedDither = null;    // as stored for the frame
+let einkState = null;      // what the frame's pictures depend on (for cache busting)
+let einkPreview = false;   // gallery shows e-ink previews
+let ditherSampleId = null; // photo in the settings preview
+let ditherTimer = null;
+
+function ditherFromControls() {
+  return {
+    method: $("#ditherMethod").value,
+    saturation: Number($("#ditherSaturation").value),
+    contrast: Number($("#ditherContrast").value),
+    autolevels: $("#ditherAutolevels").checked,
+  };
+}
+
+function setDitherControls(d) {
+  $("#ditherMethod").value = d.method;
+  $("#ditherSaturation").value = d.saturation;
+  $("#ditherContrast").value = d.contrast;
+  $("#ditherAutolevels").checked = !!d.autolevels;
+  ditherChanged(true);
+}
+
+function sameDither(a, b) {
+  return !!a && !!b && a.method === b.method && Math.abs(a.saturation - b.saturation) < 0.001 &&
+    Math.abs(a.contrast - b.contrast) < 0.001 && !!a.autolevels === !!b.autolevels;
+}
+
+/** Something the e-ink pictures depend on changed: new previews. */
+function einkChanged() {
+  renderDitherPreview();
+  if (einkPreview) renderGallery();
+}
+
+function einkKey() {
+  return encodeURIComponent(JSON.stringify(einkState || {}));
+}
+
+function einkPreviewUrl(imageId, dither) {
+  let url = withFrame("/api/frame/preview/" + imageId) + "&k=" + einkKey();
+  if (dither) {
+    url += "&method=" + dither.method + "&saturation=" + dither.saturation +
+      "&contrast=" + dither.contrast + "&autolevels=" + dither.autolevels;
+  }
+  return url;
+}
+
+/** Photo for the settings preview: a selected one, the one on the frame, or the first. */
+function ditherSample() {
+  if (ditherSampleId !== null && images.some((i) => i.id === ditherSampleId)) return ditherSampleId;
+  const sel = images.find((i) => selected.has(i.id));
+  const pick = sel || images.find((i) => i.id === shownId) || images[0];
+  ditherSampleId = pick ? pick.id : null;
+  return ditherSampleId;
+}
+
+function ditherChanged(immediate) {
+  const d = ditherFromControls();
+  $("#ditherSaturationVal").textContent = "×" + d.saturation.toFixed(2);
+  $("#ditherContrastVal").textContent = "×" + d.contrast.toFixed(2);
+  const dirty = !!savedDither && !sameDither(d, savedDither);
+  $("#ditherSaveBtn").disabled = !dirty;
+  $("#ditherResetBtn").disabled = !dirty;
+  clearTimeout(ditherTimer);
+  ditherTimer = setTimeout(renderDitherPreview, immediate ? 0 : 350);
+}
+
+function renderDitherPreview() {
+  if (!frameHas("dithered_images") || $("#einkSection").hidden) return;
+  const id = ditherSample();
+  const img = images.find((i) => i.id === id);
+  $("#ditherPreviewName").textContent = img ? (img.name || "untitled") : "no photos";
+  if (img) $("#ditherPreview").src = einkPreviewUrl(id, ditherFromControls());
+  else $("#ditherPreview").removeAttribute("src");
+}
+
+function stepDitherSample(delta) {
+  if (!images.length) return;
+  const i = Math.max(0, images.findIndex((x) => x.id === ditherSample()));
+  ditherSampleId = images[(i + delta + images.length) % images.length].id;
+  renderDitherPreview();
+}
+
+for (const id of ["#ditherMethod", "#ditherAutolevels"]) {
+  $(id).addEventListener("change", () => ditherChanged(true));
+}
+for (const id of ["#ditherSaturation", "#ditherContrast"]) {
+  $(id).addEventListener("input", () => ditherChanged(false));
+}
+$("#ditherPrevBtn").addEventListener("click", () => stepDitherSample(-1));
+$("#ditherNextBtn").addEventListener("click", () => stepDitherSample(1));
+$("#ditherResetBtn").addEventListener("click", () => { if (savedDither) setDitherControls(savedDither); });
+$("#ditherDefaultsBtn").addEventListener("click", () => setDitherControls(DITHER_DEFAULTS));
+$("#ditherLivelyBtn").addEventListener("click", () => setDitherControls(DITHER_LIVELY));
+$("#ditherSaveBtn").addEventListener("click", async () => {
+  try {
+    const data = await sendJson(withFrame("/api/frame/dither"), "PUT", ditherFromControls());
+    savedDither = data.dither;
+    if (einkState) einkState.dither = data.dither;
+    setDitherControls(savedDither);
+    await syncVersion();
+    if (einkPreview) renderGallery();
+    toast("Dither settings saved: the frame uses them from its next photo", "ok");
+  } catch (err) {
+    toast("Could not save the dither settings: " + err.message, "error");
+  }
+});
+$("#ditherPreview").addEventListener("error", () => {
+  $("#ditherPreviewName").textContent = "no preview (has the frame reported its size?)";
+});
+
+$("#einkPreviewBtn").addEventListener("click", () => {
+  einkPreview = !einkPreview;
+  $("#einkPreviewBtn").setAttribute("aria-pressed", String(einkPreview));
+  renderGallery();
 });
 
 // ---- versions of a photo ----

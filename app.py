@@ -40,7 +40,7 @@ from pathlib import Path
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from PIL import Image, ImageFilter, ImageOps
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -105,7 +105,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 38
+SERVER_VERSION = 39
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -510,6 +510,9 @@ def init_db() -> None:
         if "border_color" not in cols:
             # Colour around a whole photo in "fit" mode (#rrggbb).
             db.execute("ALTER TABLE frame_state ADD COLUMN border_color TEXT NOT NULL DEFAULT '#000000'")
+        if "dither_settings" not in cols:
+            # How photos are dithered for an e-ink frame (JSON, see dither_settings()).
+            db.execute("ALTER TABLE frame_state ADD COLUMN dither_settings TEXT NOT NULL DEFAULT '{}'")
         if "orientation_lock" not in cols:
             db.execute("ALTER TABLE frame_state ADD COLUMN orientation_lock TEXT NOT NULL DEFAULT 'auto'")
         for column, ddl in (
@@ -3060,6 +3063,7 @@ def build_frame_state(frame_id: str = FRAME_ID) -> dict:
         "blur_background": display_mode(state) == "blur",
         "display_mode": display_mode(state),
         "border_color": border_color(state),
+        "dither": dither_settings(state),
         "orientation": orientation_lock(state),
         "screen": screen_dict(state),
         "sleep": sleep_dict(state),
@@ -3089,31 +3093,213 @@ def forget_dithered(filename: str) -> None:
         path.unlink(missing_ok=True)
 
 
+# ---- e-ink dithering ----------------------------------------------------------
+#
+# Per e-ink frame: the method (Floyd-Steinberg: fine and natural; Atkinson:
+# crisper, less grain in flat areas, a bit less shadow detail) and a little
+# help for the panel's limited colours: auto levels (stretch to the full
+# range), contrast and saturation. Applied to the photo only, not to a
+# border around it.
+
+DITHER_METHODS = ("floyd-steinberg", "atkinson")
+DITHER_DEFAULTS = {"method": "floyd-steinberg", "saturation": 1.0, "contrast": 1.0, "autolevels": False}
+
+
+def clean_dither(raw: dict | None) -> dict:
+    """Dither settings with defaults filled in and values kept in range."""
+    raw = raw or {}
+    out = dict(DITHER_DEFAULTS)
+    if raw.get("method") in DITHER_METHODS:
+        out["method"] = raw["method"]
+    for key, lo, hi in (("saturation", 0.5, 2.5), ("contrast", 0.5, 2.0)):
+        try:
+            out[key] = round(min(hi, max(lo, float(raw.get(key, out[key])))), 2)
+        except (TypeError, ValueError):
+            pass
+    out["autolevels"] = bool(raw.get("autolevels", out["autolevels"]))
+    return out
+
+
+def dither_settings(state) -> dict:
+    raw = state["dither_settings"] if "dither_settings" in state.keys() else None
+    try:
+        return clean_dither(json.loads(raw or "{}"))
+    except ValueError:
+        return dict(DITHER_DEFAULTS)
+
+
+def dither_key(settings: dict) -> str:
+    """Short name for a set of dither settings (part of a cached file's name);
+    the defaults give "" so existing cached pictures stay valid."""
+    if settings == DITHER_DEFAULTS:
+        return ""
+    return "_d" + hashlib.sha1(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:8]
+
+
+def enhance(img: Image.Image, settings: dict) -> Image.Image:
+    if settings["autolevels"]:
+        img = ImageOps.autocontrast(img, cutoff=1)
+    if settings["contrast"] != 1.0:
+        img = ImageEnhance.Contrast(img).enhance(settings["contrast"])
+    if settings["saturation"] != 1.0:
+        img = ImageEnhance.Color(img).enhance(settings["saturation"])
+    return img
+
+
+def atkinson(img: Image.Image, colors: list[tuple[int, int, int]]) -> bytes:
+    """Atkinson dithering to the palette: palette index per pixel. Spreads
+    only 6/8 of the error (to 6 neighbours), so flat areas stay calmer and
+    highlights and shadows clip a little. About a second per 0.4 Mpixel."""
+    w, h = img.size
+    data = img.tobytes()
+    red = [float(v) for v in data[0::3]]
+    green = [float(v) for v in data[1::3]]
+    blue = [float(v) for v in data[2::3]]
+    pal = [(float(r), float(g), float(b)) for r, g, b in colors]
+    indices = range(len(pal))
+    n = w * h
+    out = bytearray(n)
+    for i in range(n):
+        r = red[i]
+        g = green[i]
+        b = blue[i]
+        best = 0
+        best_d = 1e18
+        for k in indices:
+            pr, pg, pb = pal[k]
+            d = (r - pr) * (r - pr) + (g - pg) * (g - pg) + (b - pb) * (b - pb)
+            if d < best_d:
+                best_d = d
+                best = k
+        out[i] = best
+        pr, pg, pb = pal[best]
+        er = (r - pr) * 0.125
+        eg = (g - pg) * 0.125
+        eb = (b - pb) * 0.125
+        x = i % w
+        for j in (
+            i + 1 if x + 1 < w else -1,
+            i + 2 if x + 2 < w else -1,
+            i + w - 1 if x > 0 else -1,
+            i + w,
+            i + w + 1 if x + 1 < w else -1,
+            i + 2 * w,
+        ):
+            if 0 <= j < n:
+                red[j] += er
+                green[j] += eg
+                blue[j] += eb
+    return bytes(out)
+
+
 def dithered_image(source: Path, width: int, height: int, mode: str, colors: list[str],
-                   border: str = "#000000") -> Image.Image:
+                   border: str = "#000000", settings: dict | None = None) -> Image.Image:
     """The photo at the panel's size (as the display mode asks) in the
-    panel's colours, Floyd-Steinberg dithered."""
+    panel's colours, dithered as the frame's settings say (a palette image
+    whose palette is the panel's colours)."""
+    settings = clean_dither(settings)
     with Image.open(source) as opened:
         img = ImageOps.exif_transpose(opened).convert("RGB")
     if mode in ("fill", "pan"):
-        img = ImageOps.fit(img, (width, height), Image.LANCZOS)
+        img = enhance(ImageOps.fit(img, (width, height), Image.LANCZOS), settings)
     else:
-        fitted = ImageOps.contain(img, (width, height), Image.LANCZOS)
+        fitted = enhance(ImageOps.contain(img, (width, height), Image.LANCZOS), settings)
         if mode == "blur":
-            canvas = ImageOps.fit(img, (width, height), Image.BILINEAR).filter(
+            canvas = enhance(ImageOps.fit(img, (width, height), Image.BILINEAR).filter(
                 ImageFilter.GaussianBlur(max(width, height) / 40)
-            )
+            ), settings)
         else:
             canvas = Image.new("RGB", (width, height), border)
         canvas.paste(fitted, ((width - fitted.width) // 2, (height - fitted.height) // 2))
         img = canvas
-    palette = []
-    for color in colors:
-        palette += [int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)]
+    rgb = [(int(c[1:3], 16), int(c[3:5], 16), int(c[5:7], 16)) for c in colors]
+    palette = [v for c in rgb for v in c]
     palette += palette[:3] * (256 - len(colors))
+    if settings["method"] == "atkinson":
+        out = Image.frombytes("P", img.size, atkinson(img, rgb))
+        out.putpalette(palette)
+        return out
     pal_img = Image.new("P", (1, 1))
     pal_img.putpalette(palette)
     return img.quantize(palette=pal_img, dither=Image.Dither.FLOYDSTEINBERG)
+
+
+def eink_picture(state, image_id: int, settings: dict | None = None) -> Path:
+    """The cached dithered picture of a photo for an e-ink frame (made if
+    needed): the version that fits best, the frame's size, display mode,
+    border, palette and dither settings (or the settings given)."""
+    with db_conn() as db:
+        row = db.execute(
+            "SELECT filename, width, height FROM images WHERE id = ?", (image_id,)
+        ).fetchone()
+        variants = image_variants(db, image_id) if row is not None else []
+    if row is None:
+        raise HTTPException(status_code=404, detail="Image not found")
+    kind = frame_kind(state)
+    screen = screen_dict(state)
+    if kind["display_type"] != "eink" or not screen:
+        raise HTTPException(status_code=400, detail="Only for e-ink frames that reported their size")
+    # The version of the photo that fits the panel best.
+    filename, _ = best_file(row, variants, screen)
+    width, height = screen["width"], screen["height"]
+    mode = display_mode(state)
+    colors = kind["colors"]
+    settings = clean_dither(settings) if settings is not None else dither_settings(state)
+    # v2: black borders in fit mode (were paper white), so old copies differ.
+    key = hashlib.sha1((",".join(colors) + "|v2").encode()).hexdigest()[:10]
+    stem = Path(filename).stem
+    border = border_color(state)
+    # The border colour is part of a "fit" picture, so of its name.
+    mode_part = f"fit{border[1:]}" if mode == "fit" else mode
+    path = DITHERED_DIR / f"{stem}_{width}x{height}_{mode_part}_{key}{dither_key(settings)}.png"
+    if not path.is_file():
+        DITHERED_DIR.mkdir(parents=True, exist_ok=True)
+        image = dithered_image(DATA_DIR / filename, width, height, mode, colors, border, settings)
+        tmp = path.with_suffix(".part")
+        image.save(tmp, "PNG", optimize=True)
+        tmp.replace(path)
+    return path
+
+
+class DitherRequest(BaseModel):
+    method: str = "floyd-steinberg"
+    saturation: float = 1.0
+    contrast: float = 1.0
+    autolevels: bool = False
+
+
+@app.put("/api/frame/dither")
+def api_set_dither(req: DitherRequest, frame_id: str = FRAME_ID):
+    """How photos are dithered for this (e-ink) frame."""
+    if req.method not in DITHER_METHODS:
+        raise HTTPException(status_code=400, detail="method must be " + " or ".join(DITHER_METHODS))
+    settings = clean_dither(req.model_dump() if hasattr(req, "model_dump") else req.dict())
+    with db_conn() as db:
+        state = ensure_frame(db, frame_id)
+        if dither_settings(state) != settings:
+            db.execute("UPDATE frame_state SET dither_settings = ? WHERE id = ?",
+                       (json.dumps(settings), state["id"]))
+            bump_version(db, state["id"])
+    return {"ok": True, "dither": settings}
+
+
+@app.get("/api/frame/preview/{image_id}")
+def api_frame_preview(
+    image_id: int, frame_id: str = FRAME_ID, method: str | None = None,
+    saturation: float | None = None, contrast: float | None = None,
+    autolevels: bool | None = None,
+):
+    """A photo as this e-ink frame shows it (PNG in the panel's colours),
+    with its own dither settings or the ones given (to try them out)."""
+    with db_conn() as db:
+        state = ensure_frame(db, frame_id)
+    settings = dither_settings(state)
+    for key, value in (("method", method), ("saturation", saturation),
+                       ("contrast", contrast), ("autolevels", autolevels)):
+        if value is not None:
+            settings[key] = value
+    path = eink_picture(state, image_id, settings)
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
 
 
 @app.get("/api/frame/image/{image_id}")
@@ -3130,34 +3316,9 @@ def api_frame_image(
     small microcontroller can stream it straight to the panel."""
     with db_conn() as db:
         state = ensure_frame(db, frame_id)
-        row = db.execute(
-            "SELECT filename, width, height FROM images WHERE id = ?", (image_id,)
-        ).fetchone()
-        variants = image_variants(db, image_id) if row is not None else []
-    if row is None:
-        raise HTTPException(status_code=404, detail="Image not found")
     kind = frame_kind(state)
-    screen = screen_dict(state)
-    if kind["display_type"] != "eink" or not screen:
-        raise HTTPException(status_code=400, detail="Only for e-ink frames that reported their size")
-    # The version of the photo that fits the panel best.
-    filename, _ = best_file(row, variants, screen)
-    width, height = screen["width"], screen["height"]
-    mode = display_mode(state)
     colors = kind["colors"]
-    # v2: black borders in fit mode (were paper white), so old copies differ.
-    key = hashlib.sha1((",".join(colors) + "|v2").encode()).hexdigest()[:10]
-    stem = Path(filename).stem
-    border = border_color(state)
-    # The border colour is part of a "fit" picture, so of its name.
-    mode_part = f"fit{border[1:]}" if mode == "fit" else mode
-    path = DITHERED_DIR / f"{stem}_{width}x{height}_{mode_part}_{key}.png"
-    if not path.is_file():
-        DITHERED_DIR.mkdir(parents=True, exist_ok=True)
-        image = dithered_image(DATA_DIR / filename, width, height, mode, colors, border)
-        tmp = path.with_suffix(".part")
-        image.save(tmp, "PNG", optimize=True)
-        tmp.replace(path)
+    path = eink_picture(state, image_id)
     if rotate not in (0, 90, 180, 270):
         raise HTTPException(status_code=400, detail="rotate must be 0, 90, 180 or 270")
     if format not in ("png", "raw4"):
