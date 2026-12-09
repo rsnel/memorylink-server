@@ -360,6 +360,9 @@
   .bt-row .bt-name { font-weight: 500; }
   .bt-row .bt-meta { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .list { display: flex; flex-direction: column; gap: 6px; }
+  #fwStatus.warn { color: var(--warn); }
+  #fwStatus.ok-text { color: var(--ok); }
+  .fw-item { gap: 8px; font-size: 13px; }
   .eink-grid { display: flex; flex-direction: column; gap: 12px; margin-top: 8px; }
   .eink-controls { display: flex; flex-direction: column; gap: 6px; }
   .eink-controls input[type=range] { width: 100%; }
@@ -646,6 +649,23 @@
         <span class="spacer"></span>
         <button id="openTrashBtn" type="button">Show deleted photos</button>
       </div>
+    </div>
+  </details>
+
+  <details id="firmwareSection" data-feature="firmware_updates">
+    <summary>Frame firmware</summary>
+    <div class="body">
+      <div id="fwRunning" class="muted"></div>
+      <div id="fwStatus"></div>
+      <div class="hint">Build the firmware with your own <code>config.h</code> (<code>pio run</code>) and upload
+        <code>.pio/build/esp32dev/firmware.bin</code> here. The frame installs it when it next wakes up and restarts
+        with it. Needs firmware 0.4.0 or newer on the frame (flashed once over USB, for the new partition table).</div>
+      <label class="check"><input id="fwAllFrames" type="checkbox"> All ESP32 frames, not only this one</label>
+      <div class="row">
+        <label class="btn">Upload firmware.bin…<input id="fwInput" type="file" accept=".bin,application/octet-stream" hidden></label>
+        <button id="fwCancelBtn" class="danger" type="button" hidden>Stop offering</button>
+      </div>
+      <div id="fwList" class="list"></div>
     </div>
   </details>
 
@@ -1391,6 +1411,8 @@ async function loadFrameState() {
     $("#showClock").checked = !!data.show_clock;
     setDisplayModeRadio(data.display_mode || (data.blur_background ? "blur" : "fit"));
     setBorderColor(data.border_color || "#000000");
+    renderFirmwareStatus(data.firmware_status);
+    loadFirmwareList();
     einkState = { dither: data.dither || null, mode: data.display_mode, border: data.border_color };
     savedDither = data.dither ? Object.assign({}, data.dither) : null;
     if (savedDither) setDitherControls(savedDither);
@@ -1419,6 +1441,7 @@ async function refreshStatus() {
   // Another frame was picked meanwhile (or is loading): not for this page.
   if (id !== currentFrameId || token !== frameLoadToken || !frame) return;
   applyFrameInfo(data);
+  if ("firmware_status" in data) renderFirmwareStatus(data.firmware_status);
   if (data.kind) applyFrameKind(data.kind);
   const next = data.shown_image_id ?? null;
   const nextOnline = !!data.online;
@@ -1562,6 +1585,9 @@ function renderRecommendations(info) {
       (info.frame_version_code
         ? "Frame app " + (info.frame_version_name || "?") + " (build " + info.frame_version_code + ")"
         : "The frame has not reported its version yet");
+    $("#fwRunning").textContent = info.frame_version_code
+      ? "Running firmware " + (info.frame_version_name || "?") + " (code " + info.frame_version_code + ")"
+      : "The frame has not reported its firmware version yet";
     $("#serverInfo").textContent = "Server version " + info.server_version +
       (info.server_behind ? " (newer files installed: restart to use them)" : "");
   }
@@ -2614,6 +2640,91 @@ $("#setDateBtn").addEventListener("click", async () => {
     toast(data.taken ? "Taken on " + takenName(data.taken) : "Date cleared", "ok");
   } catch (err) {
     toast("Could not set the date: " + err.message, "error");
+  }
+});
+
+// ---- firmware over the air (ESP32 frames) ----
+let firmwareFiles = [];
+
+function currentFrameName() {
+  const f = frames.find((x) => x.id === currentFrameId);
+  return f ? f.display_name : "";
+}
+
+function renderFirmwareStatus(st) {
+  const el = $("#fwStatus");
+  $("#fwCancelBtn").hidden = !st || st.status === "done";
+  if (!st) { el.textContent = ""; return; }
+  const name = (st.version_name || "?") + " (code " + st.version_code + ")";
+  const when = st.at ? " · " + new Date(st.at).toLocaleString([], { hourCycle: "h23" }) : "";
+  el.className = st.status === "failed" ? "warn" : st.status === "done" ? "ok-text" : "";
+  el.textContent = {
+    pending: "Offered: firmware " + name + ". The frame installs it when it next wakes up.",
+    installing: "Installing firmware " + name + "…" + when,
+    done: "Installed: firmware " + name + when,
+    failed: "Installing firmware " + name + " failed" + (st.message ? ": " + st.message : "") + when +
+      ". The frame keeps its old firmware; offer it again to retry.",
+  }[st.status] || "";
+}
+
+function renderFirmwareList() {
+  $("#fwList").innerHTML = firmwareFiles.slice(0, 5).map((f) =>
+    '<div class="row fw-item"><span><b>' + escapeHtml(f.version_name) + "</b> (code " + f.version_code + ") · " +
+    Math.round(f.size / 1024) + " KB · " + new Date(f.uploaded_at).toLocaleDateString() + "</span>" +
+    '<span class="spacer"></span><button data-sha="' + f.sha256 + '" class="small" type="button">Install</button></div>'
+  ).join("");
+}
+
+async function loadFirmwareList() {
+  if (!frameHas("firmware_updates")) return;
+  try {
+    firmwareFiles = (await api("/api/firmware")).firmware;
+    renderFirmwareList();
+  } catch (e) { /* the section stays empty */ }
+}
+
+async function pushFirmware(sha) {
+  const all = $("#fwAllFrames").checked;
+  const f = firmwareFiles.find((x) => x.sha256 === sha);
+  const who = all ? "every ESP32 frame" : "“" + (currentFrameName() || currentFrameId) + "”";
+  if (!confirm("Install firmware " + f.version_name + " (code " + f.version_code + ") on " + who + "?\n\n" +
+      "It installs when the frame next wakes up, then the frame restarts. If the new firmware can't reach " +
+      "the server (wrong Wi-Fi or server settings in its config.h), the frame needs a USB cable again.")) return;
+  try {
+    const data = await sendJson(withFrame("/api/frame/firmware"), "POST", { sha256: sha, all_frames: all });
+    toast("Firmware " + f.version_name + " offered to " + plural(data.frames.length, "frame"), "ok");
+    loadFrameState();
+  } catch (err) {
+    toast("Could not offer the firmware: " + err.message, "error");
+  }
+}
+
+$("#fwInput").addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  const form = new FormData();
+  form.append("file", file);
+  try {
+    const data = await api("/api/firmware", { method: "POST", body: form });
+    await loadFirmwareList();
+    toast("Uploaded firmware " + data.firmware.version_name + " (code " + data.firmware.version_code + ")", "ok");
+    pushFirmware(data.firmware.sha256);
+  } catch (err) {
+    toast("Could not upload the firmware: " + err.message, "error");
+  }
+});
+$("#fwList").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-sha]");
+  if (btn) pushFirmware(btn.dataset.sha);
+});
+$("#fwCancelBtn").addEventListener("click", async () => {
+  try {
+    await api(withFrame("/api/frame/firmware"), { method: "DELETE" });
+    renderFirmwareStatus(null);
+    toast("The frame is no longer offered new firmware", "ok");
+  } catch (err) {
+    toast(err.message, "error");
   }
 });
 

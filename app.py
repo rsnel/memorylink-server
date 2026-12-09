@@ -105,7 +105,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 40
+SERVER_VERSION = 41
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -147,6 +147,7 @@ FRAME_ROUTES = [
     ("GET", "/images/"),
     ("GET", "/update/"),
     ("GET", "/update.apk"),
+    ("GET", "/firmware/"),
 ]
 
 # Requests that are a frame speaking for itself (these carry frame_id).
@@ -523,6 +524,14 @@ def init_db() -> None:
         if "border_color" not in cols:
             # Colour around a whole photo in "fit" mode (#rrggbb).
             db.execute("ALTER TABLE frame_state ADD COLUMN border_color TEXT NOT NULL DEFAULT '#000000'")
+        if "fw_sha256" not in cols:
+            # Firmware offered to an ESP32 frame: file, its version code, and
+            # how it went (pending, installing, done, failed + message).
+            db.execute("ALTER TABLE frame_state ADD COLUMN fw_sha256 TEXT")
+            db.execute("ALTER TABLE frame_state ADD COLUMN fw_code INTEGER")
+            db.execute("ALTER TABLE frame_state ADD COLUMN fw_status TEXT")
+            db.execute("ALTER TABLE frame_state ADD COLUMN fw_message TEXT")
+            db.execute("ALTER TABLE frame_state ADD COLUMN fw_at TEXT")
         if "on_this_day" not in cols:
             # Slideshow prefers photos taken around today's date in earlier years.
             db.execute("ALTER TABLE frame_state ADD COLUMN on_this_day INTEGER NOT NULL DEFAULT 0")
@@ -700,6 +709,8 @@ def frame_features(state) -> dict:
         "transitions": android,
         "bluetooth": android,
         "dithered_images": frame_display_type(state) == "eink",
+        # Firmware over the air (ESP32 frames; the web app uploads a .bin).
+        "firmware_updates": frame_platform(state) == "esp32",
         # A slow pan needs a screen that redraws smoothly: not e-ink.
         "panning": frame_display_type(state) != "eink",
     }
@@ -2926,6 +2937,158 @@ def border_color(state) -> str:
     return normalize_color(value) or "#000000"
 
 
+# ---- firmware over the air (ESP32 frames) -----------------------------------
+#
+# The firmware is built with the frame's own config.h (Wi-Fi, server), so
+# it is uploaded here rather than fetched from CI. A .bin must be an ESP32
+# app image (first byte 0xE9) carrying the marker
+#   MemoryLinkFW:<version code>:<version name>:esp32-eink
+# (main.cpp), and fit an OTA slot (min_spiffs: 1,966,080 bytes). Pushed to a
+# frame, it is offered in /api/frame/current until the frame runs that
+# version (done) or reports failed; the frame installs it on waking up.
+
+FIRMWARE_DIR = DATA_DIR / "firmware"
+FIRMWARE_MAX_BYTES = 0x1E0000
+_FW_MARKER = re.compile(rb"MemoryLinkFW:(\d{1,9}):([0-9A-Za-z.+\-]{1,32}):([a-z0-9\-]{1,32})\x00")
+
+
+def firmware_info(sha256: str) -> dict | None:
+    meta = FIRMWARE_DIR / f"{sha256}.json"
+    if not re.fullmatch(r"[0-9a-f]{64}", sha256 or "") or not meta.is_file():
+        return None
+    try:
+        return json.loads(meta.read_text())
+    except ValueError:
+        return None
+
+
+def firmware_offer(state) -> dict | None:
+    """What an ESP32 frame should install now, or None."""
+    if frame_platform(state) != "esp32" or not state["fw_sha256"]:
+        return None
+    if state["fw_status"] not in ("pending", "installing"):
+        return None
+    info = firmware_info(state["fw_sha256"])
+    if info is None:
+        return None
+    return {
+        "url": f"/firmware/{info['sha256']}.bin",
+        "size": info["size"],
+        "md5": info["md5"],
+        "version_code": info["version_code"],
+        "version_name": info["version_name"],
+    }
+
+
+def firmware_status(state) -> dict | None:
+    if not state["fw_sha256"]:
+        return None
+    info = firmware_info(state["fw_sha256"]) or {}
+    return {
+        "sha256": state["fw_sha256"],
+        "version_code": state["fw_code"],
+        "version_name": info.get("version_name"),
+        "status": state["fw_status"],
+        "message": state["fw_message"],
+        "at": state["fw_at"],
+    }
+
+
+def firmware_list() -> list[dict]:
+    if not FIRMWARE_DIR.is_dir():
+        return []
+    items = []
+    for meta in FIRMWARE_DIR.glob("*.json"):
+        try:
+            items.append(json.loads(meta.read_text()))
+        except ValueError:
+            continue
+    return sorted(items, key=lambda i: i.get("uploaded_at", ""), reverse=True)
+
+
+@app.post("/api/firmware")
+async def api_upload_firmware(file: UploadFile = File(...)):
+    """Store a firmware image for ESP32 frames (checked, by SHA-256)."""
+    data = await file.read(FIRMWARE_MAX_BYTES + 1)
+    if len(data) > FIRMWARE_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Too large for an OTA slot (max 1,966,080 bytes)")
+    if len(data) < 1024 or data[0] != 0xE9:
+        raise HTTPException(status_code=400, detail="Not an ESP32 firmware image (.pio/build/esp32dev/firmware.bin)")
+    m = _FW_MARKER.search(data)
+    if not m:
+        raise HTTPException(status_code=400, detail="Not MemoryLink e-ink firmware (no version marker; 0.4.0 or newer)")
+    sha256 = hashlib.sha256(data).hexdigest()
+    info = {
+        "sha256": sha256,
+        "md5": hashlib.md5(data).hexdigest(),
+        "size": len(data),
+        "version_code": int(m[1]),
+        "version_name": m[2].decode(),
+        "target": m[3].decode(),
+        "name": file.filename or "firmware.bin",
+        "uploaded_at": now(),
+    }
+    FIRMWARE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = FIRMWARE_DIR / f"{sha256}.part"
+    tmp.write_bytes(data)
+    tmp.replace(FIRMWARE_DIR / f"{sha256}.bin")
+    (FIRMWARE_DIR / f"{sha256}.json").write_text(json.dumps(info))
+    return {"ok": True, "firmware": info}
+
+
+@app.get("/api/firmware")
+def api_list_firmware():
+    return {"firmware": firmware_list()}
+
+
+@app.get("/firmware/{sha256}.bin")
+def get_firmware(sha256: str):
+    info = firmware_info(sha256)
+    if info is None or not (FIRMWARE_DIR / f"{sha256}.bin").is_file():
+        raise HTTPException(status_code=404, detail="Firmware not found")
+    return FileResponse(FIRMWARE_DIR / f"{sha256}.bin", media_type="application/octet-stream",
+                        filename=f"memorylink-eink-{info['version_name']}.bin")
+
+
+class FirmwarePushRequest(BaseModel):
+    sha256: str
+    all_frames: bool = False
+
+
+@app.post("/api/frame/firmware")
+def api_push_firmware(req: FirmwarePushRequest, frame_id: str = FRAME_ID):
+    """Offer firmware to this ESP32 frame (or every ESP32 frame); each
+    installs it when it next wakes up."""
+    info = firmware_info(req.sha256)
+    if info is None:
+        raise HTTPException(status_code=404, detail="Firmware not found")
+    with db_conn() as db:
+        if req.all_frames:
+            states = [s for s in db.execute("SELECT * FROM frame_state").fetchall()
+                      if frame_platform(s) == "esp32"]
+        else:
+            states = [ensure_frame(db, frame_id)]
+            if frame_platform(states[0]) != "esp32":
+                raise HTTPException(status_code=400, detail="Firmware is for ESP32 frames")
+        for st in states:
+            db.execute(
+                "UPDATE frame_state SET fw_sha256 = ?, fw_code = ?, fw_status = 'pending', "
+                "fw_message = NULL, fw_at = ?, version = version + 1 WHERE id = ?",
+                (info["sha256"], info["version_code"], now(), st["id"]),
+            )
+    return {"ok": True, "frames": [s["id"] for s in states], "firmware": info}
+
+
+@app.delete("/api/frame/firmware")
+def api_cancel_firmware(frame_id: str = FRAME_ID):
+    """Stop offering firmware to this frame."""
+    with db_conn() as db:
+        state = ensure_frame(db, frame_id)
+        db.execute("UPDATE frame_state SET fw_sha256 = NULL, fw_code = NULL, fw_status = NULL, "
+                   "fw_message = NULL, fw_at = NULL WHERE id = ?", (state["id"],))
+    return {"ok": True}
+
+
 class BorderColorRequest(BaseModel):
     color: str
 
@@ -3197,6 +3360,8 @@ def build_frame_state(frame_id: str = FRAME_ID) -> dict:
         "display_mode": display_mode(state),
         "border_color": border_color(state),
         "dither": dither_settings(state),
+        "firmware": firmware_offer(state),
+        "firmware_status": firmware_status(state),
         "orientation": orientation_lock(state),
         "screen": screen_dict(state),
         "sleep": sleep_dict(state),
@@ -3600,6 +3765,7 @@ def api_frame_status(frame_id: str = FRAME_ID):
         "asleep": frame_asleep(state),
         "shown_image_id": state["shown_image_id"],
         "shown_at": state["shown_at"],
+        "firmware_status": firmware_status(state),
         "last_seen_at": state["last_seen_at"],
         "restart_id": state["restart_id"],
         **presence_fields(state),
@@ -3641,6 +3807,8 @@ def api_frame_heartbeat(
     os_version: str | None = None,
     sleep_seconds: int | None = None,
     checkin_at: str | None = None,
+    fw_status: str | None = None,
+    fw_error: str | None = None,
 ):
     """Mark the frame as alive; called on every poll (and when it turns).
 
@@ -3705,6 +3873,15 @@ def api_frame_heartbeat(
             if (old is None or old["width"] * screen_height != old["height"] * screen_width) and \
                     db.execute("SELECT 1 FROM image_variants LIMIT 1").fetchone():
                 bump_version(db, state["id"])
+        # Firmware over the air: the frame says how it went; running the
+        # offered version means it worked.
+        if state["fw_sha256"] and state["fw_status"] in ("pending", "installing"):
+            if version_code is not None and version_code == state["fw_code"]:
+                db.execute("UPDATE frame_state SET fw_status = 'done', fw_message = NULL, fw_at = ? "
+                           "WHERE id = ?", (now(), state["id"]))
+            elif fw_status in ("installing", "failed"):
+                db.execute("UPDATE frame_state SET fw_status = ?, fw_message = ?, fw_at = ? WHERE id = ?",
+                           (fw_status, (fw_error or "")[:200] or None, now(), state["id"]))
         if version_code is not None:
             db.execute(
                 "UPDATE frame_state SET last_seen_at = ?, frame_version_code = ?, "

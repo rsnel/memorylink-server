@@ -38,6 +38,10 @@ update status are per frame.
   common formats (JPEG/PNG/WebP/GIF/BMP). The new photos are selected right
   after the upload so they can be tagged in one go. Files that are not images
   are skipped and named in the message.
+- **Frame firmware** (ESP32 frames, firmware 0.4.0 or newer) — upload a
+  `firmware.bin` built with the frame's own `config.h`; the frame installs it
+  over Wi-Fi when it next wakes up and the web app shows *Installed* or why
+  it failed. See `esp32-eink/README.md` in the app repository.
 - **On this day** — next to Shuffle: photos taken around today's date
   (±3 days) in earlier years get the slideshow to themselves, within its tag
   filter; on days without any the normal selection plays. Frames switch at
@@ -146,6 +150,11 @@ and combined again like any other.
 | DELETE | `/api/variants/{id}` | delete one version |
 | PUT | `/api/frame/border` | `{color: "#rrggbb"}` → colour around a whole photo ("Whole photo, with a border"), per frame |
 | POST | `/api/images/taken` | `{image_ids: [], taken: "YYYY-MM-DD" or null}` → set or clear when photos were taken |
+| POST | `/api/firmware` | upload an ESP32 `firmware.bin` (multipart `file`; checked for the MemoryLink e-ink version marker) |
+| GET | `/api/firmware` | uploaded firmware files |
+| POST | `/api/frame/firmware` | `{sha256, all_frames}` → offer firmware to this ESP32 frame (or all); it installs it when it wakes up |
+| DELETE | `/api/frame/firmware` | stop offering firmware to this frame |
+| GET | `/firmware/{sha256}.bin` | the firmware file (frames download it from here) |
 | PUT | `/api/frame/dither` | `{method: "floyd-steinberg"\|"atkinson", saturation, contrast, autolevels}` → how photos are dithered for this e-ink frame |
 | GET | `/api/frame/preview/{id}` | a photo as this e-ink frame shows it (PNG in the panel's colours); optional `method`, `saturation`, `contrast`, `autolevels` to try other settings |
 | POST | `/api/images/delete` | `{image_ids: []}` → delete several images |
