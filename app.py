@@ -41,6 +41,7 @@ from pathlib import Path
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
+import eink_dither
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 from pydantic import BaseModel
 
@@ -106,7 +107,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 44
+SERVER_VERSION = 45
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -398,6 +399,9 @@ def init_db() -> None:
                 found = date_from_name(r["original_name"])
                 if found:
                     db.execute("UPDATE images SET taken_at = ? WHERE id = ?", (found, r["id"]))
+        if "dither" not in img_cols:
+            # A photo's own e-ink dither settings (JSON), overriding the frame's.
+            db.execute("ALTER TABLE images ADD COLUMN dither TEXT")
         if "caption" not in img_cols:
             # A line of text for the photo, set in the web app; frames can
             # show it.
@@ -412,6 +416,8 @@ def init_db() -> None:
             db.execute("ALTER TABLE deleted_images ADD COLUMN taken_at TEXT")
         if "caption" not in del_cols:
             db.execute("ALTER TABLE deleted_images ADD COLUMN caption TEXT")
+        if "dither" not in del_cols:
+            db.execute("ALTER TABLE deleted_images ADD COLUMN dither TEXT")
         if "lat" not in del_cols:
             db.execute("ALTER TABLE deleted_images ADD COLUMN lat REAL")
             db.execute("ALTER TABLE deleted_images ADD COLUMN lon REAL")
@@ -1076,6 +1082,7 @@ def image_dict(db, row, tags: list[str] | None = None, variants=None) -> dict:
         "taken": row["taken_at"] if "taken_at" in row.keys() else None,
         "location": location_dict(row),
         "caption": row["caption"] if "caption" in row.keys() else None,
+        "dither": photo_dither(row["dither"]) if "dither" in row.keys() else None,
         "tags": tags,
         # Other versions (shapes) of this photo; frames get the best fit.
         "variants": [variant_dict(v) for v in variants],
@@ -2347,11 +2354,12 @@ def move_to_deleted(image_id: int, user: str) -> None:
         db.execute(
             "INSERT OR REPLACE INTO deleted_images (id, filename, original_name, width, "
             "height, position, created_at, tags, deleted_by, folder, deleted_at, variants, taken_at, "
-            "lat, lon, caption) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "lat, lon, caption, dither) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 row["id"], filename, row["original_name"], row["width"], row["height"],
                 row["position"], row["created_at"], json.dumps(tags), user, folder, now(),
                 json.dumps(kept_variants), row["taken_at"], row["lat"], row["lon"], row["caption"],
+                row["dither"],
             ),
         )
         forget_image(db, image_id)
@@ -2442,10 +2450,11 @@ def api_deleted_restore(deleted_id: int):
             image_id = None  # the id was reused somehow; take a new one
         cur = db.execute(
             "INSERT INTO images (id, filename, original_name, width, height, position, "
-            "created_at, taken_at, lat, lon, caption) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "created_at, taken_at, lat, lon, caption, dither) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 image_id, filename, row["original_name"], row["width"], row["height"],
                 row["position"], row["created_at"], row["taken_at"], row["lat"], row["lon"], row["caption"],
+                row["dither"],
             ),
         )
         tags = json.loads(row["tags"] or "[]")
@@ -2763,9 +2772,9 @@ def api_variant_separate(variant_id: int):
         position = db.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM images").fetchone()[0]
         cur = db.execute(
             "INSERT INTO images (filename, original_name, width, height, position, created_at, taken_at, "
-            "lat, lon, caption) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "lat, lon, caption, dither) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (v["filename"], row["original_name"], v["width"], v["height"], position, now(), row["taken_at"],
-             row["lat"], row["lon"], row["caption"]),
+             row["lat"], row["lon"], row["caption"], row["dither"]),
         )
         if tags:
             add_image_tags(db, cur.lastrowid, tags)
@@ -3643,14 +3652,17 @@ def forget_dithered(filename: str) -> None:
 
 # ---- e-ink dithering ----------------------------------------------------------
 #
-# Per e-ink frame: the method (Floyd-Steinberg: fine and natural; Atkinson:
-# crisper, less grain in flat areas, a bit less shadow detail) and a little
-# help for the panel's limited colours: auto levels (stretch to the full
-# range), contrast and saturation. Applied to the photo only, not to a
-# border around it.
+# Per e-ink frame, and optionally per photo (overriding the frame's): the
+# method (error diffusion kernels or an ordered pattern, see eink_dither),
+# "perceptual" colour choice (fit into the panel's gamut, spread the error
+# in linear light, pick colours by OKLab; truer colours, needs numpy),
+# serpentine rows, strength (how much of the error is passed on), and a
+# little help for the panel's limited colours: auto levels, contrast and
+# saturation (applied to the photo only, not to a border around it).
 
-DITHER_METHODS = ("floyd-steinberg", "atkinson")
-DITHER_DEFAULTS = {"method": "floyd-steinberg", "saturation": 1.0, "contrast": 1.0, "autolevels": False}
+DITHER_METHODS = eink_dither.METHODS
+DITHER_DEFAULTS = {"method": "floyd-steinberg", "saturation": 1.0, "contrast": 1.0, "autolevels": False,
+                   "perceptual": False, "serpentine": False, "strength": 1.0}
 
 
 def clean_dither(raw: dict | None) -> dict:
@@ -3659,12 +3671,13 @@ def clean_dither(raw: dict | None) -> dict:
     out = dict(DITHER_DEFAULTS)
     if raw.get("method") in DITHER_METHODS:
         out["method"] = raw["method"]
-    for key, lo, hi in (("saturation", 0.5, 2.5), ("contrast", 0.5, 2.0)):
+    for key, lo, hi in (("saturation", 0.5, 2.5), ("contrast", 0.5, 2.0), ("strength", 0.3, 1.0)):
         try:
             out[key] = round(min(hi, max(lo, float(raw.get(key, out[key])))), 2)
         except (TypeError, ValueError):
             pass
-    out["autolevels"] = bool(raw.get("autolevels", out["autolevels"]))
+    for key in ("autolevels", "perceptual", "serpentine"):
+        out[key] = bool(raw.get(key, out[key]))
     return out
 
 
@@ -3694,52 +3707,6 @@ def enhance(img: Image.Image, settings: dict) -> Image.Image:
     return img
 
 
-def atkinson(img: Image.Image, colors: list[tuple[int, int, int]]) -> bytes:
-    """Atkinson dithering to the palette: palette index per pixel. Spreads
-    only 6/8 of the error (to 6 neighbours), so flat areas stay calmer and
-    highlights and shadows clip a little. About a second per 0.4 Mpixel."""
-    w, h = img.size
-    data = img.tobytes()
-    red = [float(v) for v in data[0::3]]
-    green = [float(v) for v in data[1::3]]
-    blue = [float(v) for v in data[2::3]]
-    pal = [(float(r), float(g), float(b)) for r, g, b in colors]
-    indices = range(len(pal))
-    n = w * h
-    out = bytearray(n)
-    for i in range(n):
-        r = red[i]
-        g = green[i]
-        b = blue[i]
-        best = 0
-        best_d = 1e18
-        for k in indices:
-            pr, pg, pb = pal[k]
-            d = (r - pr) * (r - pr) + (g - pg) * (g - pg) + (b - pb) * (b - pb)
-            if d < best_d:
-                best_d = d
-                best = k
-        out[i] = best
-        pr, pg, pb = pal[best]
-        er = (r - pr) * 0.125
-        eg = (g - pg) * 0.125
-        eb = (b - pb) * 0.125
-        x = i % w
-        for j in (
-            i + 1 if x + 1 < w else -1,
-            i + 2 if x + 2 < w else -1,
-            i + w - 1 if x > 0 else -1,
-            i + w,
-            i + w + 1 if x + 1 < w else -1,
-            i + 2 * w,
-        ):
-            if 0 <= j < n:
-                red[j] += er
-                green[j] += eg
-                blue[j] += eb
-    return bytes(out)
-
-
 def dithered_image(source: Path, width: int, height: int, mode: str, colors: list[str],
                    border: str = "#000000", settings: dict | None = None) -> Image.Image:
     """The photo at the panel's size (as the display mode asks) in the
@@ -3763,10 +3730,15 @@ def dithered_image(source: Path, width: int, height: int, mode: str, colors: lis
     rgb = [(int(c[1:3], 16), int(c[3:5], 16), int(c[5:7], 16)) for c in colors]
     palette = [v for c in rgb for v in c]
     palette += palette[:3] * (256 - len(colors))
-    if settings["method"] == "atkinson":
-        out = Image.frombytes("P", img.size, atkinson(img, rgb))
+    plain = (settings["method"] == "floyd-steinberg" and not settings["perceptual"]
+             and not settings["serpentine"] and settings["strength"] == 1.0)
+    if not plain:
+        out = Image.frombytes("P", img.size, eink_dither.dither(
+            img.tobytes(), img.width, img.height, rgb, settings["method"], settings["perceptual"],
+            settings["serpentine"], settings["strength"]))
         out.putpalette(palette)
         return out
+    # The defaults: Pillow's own Floyd-Steinberg (fast, in C).
     pal_img = Image.new("P", (1, 1))
     pal_img.putpalette(palette)
     return img.quantize(palette=pal_img, dither=Image.Dither.FLOYDSTEINBERG)
@@ -3843,7 +3815,7 @@ def eink_picture(state, image_id: int, settings: dict | None = None) -> Path:
     border, palette and dither settings (or the settings given)."""
     with db_conn() as db:
         row = db.execute(
-            "SELECT filename, width, height, caption FROM images WHERE id = ?", (image_id,)
+            "SELECT filename, width, height, caption, dither FROM images WHERE id = ?", (image_id,)
         ).fetchone()
         variants = image_variants(db, image_id) if row is not None else []
     if row is None:
@@ -3858,7 +3830,10 @@ def eink_picture(state, image_id: int, settings: dict | None = None) -> Path:
     width, height = screen["width"], screen["height"]
     mode = display_mode(state)
     colors = kind["colors"]
-    settings = clean_dither(settings) if settings is not None else dither_settings(state)
+    if settings is not None:
+        settings = clean_dither(settings)
+    else:  # the photo's own settings, else the frame's
+        settings = photo_dither(row["dither"]) or dither_settings(state)
     # v2: black borders in fit mode (were paper white), so old copies differ.
     key = hashlib.sha1((",".join(colors) + "|v2").encode()).hexdigest()[:10]
     stem = Path(filename).stem
@@ -3883,14 +3858,48 @@ class DitherRequest(BaseModel):
     saturation: float = 1.0
     contrast: float = 1.0
     autolevels: bool = False
+    perceptual: bool = False
+    serpentine: bool = False
+    strength: float = 1.0
+
+
+def dither_from_request(req: DitherRequest) -> dict:
+    if req.method not in DITHER_METHODS:
+        raise HTTPException(status_code=400, detail="method must be one of " + ", ".join(DITHER_METHODS))
+    return clean_dither(req.model_dump() if hasattr(req, "model_dump") else req.dict())
+
+
+def photo_dither(raw) -> dict | None:
+    """A photo's own dither settings (overriding the frame's), or None."""
+    if not raw:
+        return None
+    try:
+        return clean_dither(json.loads(raw))
+    except ValueError:
+        return None
+
+
+class PhotoDitherRequest(BaseModel):
+    dither: DitherRequest | None = None  # None: use the frame's settings again
+
+
+@app.put("/api/images/{image_id}/dither")
+def api_set_photo_dither(image_id: int, req: PhotoDitherRequest):
+    """Dither settings for one photo, used on every e-ink frame instead of
+    the frame's own (or None to go back to those)."""
+    settings = dither_from_request(req.dither) if req.dither is not None else None
+    with db_conn() as db:
+        image_row(db, image_id)
+        db.execute("UPDATE images SET dither = ? WHERE id = ?",
+                   (json.dumps(settings) if settings else None, image_id))
+        bump_all_frames(db)
+    return {"ok": True, "image_id": image_id, "dither": settings}
 
 
 @app.put("/api/frame/dither")
 def api_set_dither(req: DitherRequest, frame_id: str = FRAME_ID):
     """How photos are dithered for this (e-ink) frame."""
-    if req.method not in DITHER_METHODS:
-        raise HTTPException(status_code=400, detail="method must be " + " or ".join(DITHER_METHODS))
-    settings = clean_dither(req.model_dump() if hasattr(req, "model_dump") else req.dict())
+    settings = dither_from_request(req)
     with db_conn() as db:
         state = ensure_frame(db, frame_id)
         if dither_settings(state) != settings:
@@ -3904,19 +3913,62 @@ def api_set_dither(req: DitherRequest, frame_id: str = FRAME_ID):
 def api_frame_preview(
     image_id: int, frame_id: str = FRAME_ID, method: str | None = None,
     saturation: float | None = None, contrast: float | None = None,
-    autolevels: bool | None = None,
+    autolevels: bool | None = None, perceptual: bool | None = None,
+    serpentine: bool | None = None, strength: float | None = None,
+    seen: int | None = None,
 ):
     """A photo as this e-ink frame shows it (PNG in the panel's colours),
-    with its own dither settings or the ones given (to try them out)."""
+    with the settings it gets (the photo's own, else the frame's) or the
+    ones given (to try them out).
+
+    seen=<width>: scaled down to that width the way the eye takes in the
+    dots, in linear light (a browser scales in sRGB, which makes a dithered
+    picture look darker and off-colour)."""
     with db_conn() as db:
         state = ensure_frame(db, frame_id)
-    settings = dither_settings(state)
-    for key, value in (("method", method), ("saturation", saturation),
-                       ("contrast", contrast), ("autolevels", autolevels)):
-        if value is not None:
-            settings[key] = value
+        row = db.execute("SELECT dither FROM images WHERE id = ?", (image_id,)).fetchone()
+    given = {"method": method, "saturation": saturation, "contrast": contrast, "autolevels": autolevels,
+             "perceptual": perceptual, "serpentine": serpentine, "strength": strength}
+    settings = None
+    if any(v is not None for v in given.values()):
+        settings = (photo_dither(row["dither"]) if row else None) or dither_settings(state)
+        settings.update({k: v for k, v in given.items() if v is not None})
     path = eink_picture(state, image_id, settings)
+    if seen:
+        path = seen_picture(path, max(32, min(seen, 2000)))
     return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+
+
+_SRGB_TO_LINEAR = [eink_dither.srgb_to_linear(v) for v in range(256)]
+
+
+def seen_picture(path: Path, width: int) -> Path:
+    """A dithered picture scaled down in linear light (cached next to it)."""
+    out = path.with_name(f"{path.stem}_seen{width}.png")
+    if out.is_file():
+        return out
+    with Image.open(path) as opened:
+        rgb = opened.convert("RGB")
+    if width >= rgb.width:
+        return path
+    height = max(1, round(rgb.height * width / rgb.width))
+    try:
+        import numpy as np
+    except ImportError:  # not installed yet (pip install -r requirements.txt)
+        return path
+
+    lin = np.array(_SRGB_TO_LINEAR, dtype=np.float32)[np.asarray(rgb)]
+    small = np.stack([
+        np.asarray(Image.fromarray(lin[:, :, c], "F").resize((width, height), Image.BOX))
+        for c in range(3)
+    ], axis=2)
+    small = np.clip(small, 0.0, 1.0)
+    enc = np.where(small <= 0.0031308, 12.92 * small, 1.055 * small ** (1 / 2.4) - 0.055)
+    picture = Image.fromarray((enc * 255 + 0.5).astype(np.uint8), "RGB")
+    tmp = out.with_suffix(".part")
+    picture.save(tmp, "PNG")
+    tmp.replace(out)
+    return out
 
 
 @app.get("/api/frame/image/{image_id}")

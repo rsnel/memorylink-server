@@ -68,11 +68,29 @@ update status are per frame.
   earlier), and can be set for selected photos with **Set date…**. Cards
   show the date.
 - **E-ink picture** (e-ink frames) — the server dithers photos to the
-  panel's few colours. Settings → *E-ink picture* shows one photo as the
-  frame will show it while you try the method (Floyd–Steinberg: fine and
-  natural; Atkinson: crisper, calmer flat areas), colour, contrast and auto
-  levels; *Save for this frame* makes the frame use them. **E-ink preview**
-  above the gallery shows every photo that way.
+  panel's few colours (`eink_dither.py`). Settings → *E-ink picture* shows
+  one photo as the frame will show it while you try:
+  - the method: error diffusion (Floyd–Steinberg, Atkinson, Sierra Lite,
+    Burkes, Sierra, Stucki, Jarvis–Judice–Ninke) or an ordered pattern
+    (Bayer, noise);
+  - *True colours* (perceptual): the photo is first fitted into the
+    colours the panel can mix (its black and white become the panel's;
+    colours it can't make move towards grey of the same brightness), the
+    error is spread in linear light and colours are picked by OKLab
+    distance. Measured on a test photo, blurred as the eye blends the dots,
+    it lands within ΔE ≈ 1 of what the panel can show, where plain RGB
+    dithering is ≈ 8 off (everything drifts to yellow). Needs numpy;
+  - serpentine rows, strength (how much of the error is passed on),
+    colour, contrast and auto levels.
+
+  *Save for this frame* makes the frame use them; *Save for this photo*
+  gives one photo its own settings on every e-ink frame (*own dither* on
+  its card). The previews are scaled by the server in linear light, the
+  way the eye blends the dots (a browser scales in sRGB, which makes a
+  dithered picture look darker and redder than the panel does).
+  **E-ink preview** above the gallery shows every photo that way. The
+  default (Floyd–Steinberg in RGB) still uses Pillow's fast built-in one;
+  the others take 0.5–2 s per picture, once (cached).
 - **Versions** — the same picture in different shapes (say a portrait and a
   landscape crop) can be one photo with several versions: tags, order, the
   slideshow and deleting treat it as one photo, and every frame gets the
@@ -176,8 +194,9 @@ and combined again like any other.
 | POST | `/api/frame/firmware` | `{sha256, all_frames}` → offer firmware to this ESP32 frame (or all); it installs it when it wakes up. Generic firmware: 400 for a frame without `settings=nvs`; with `all_frames` such frames are listed in `skipped` |
 | DELETE | `/api/frame/firmware` | stop offering firmware to this frame |
 | GET | `/firmware/{sha256}.bin` | the firmware file (frames download it from here) |
-| PUT | `/api/frame/dither` | `{method: "floyd-steinberg"\|"atkinson", saturation, contrast, autolevels}` → how photos are dithered for this e-ink frame |
-| GET | `/api/frame/preview/{id}` | a photo as this e-ink frame shows it (PNG in the panel's colours); optional `method`, `saturation`, `contrast`, `autolevels` to try other settings |
+| PUT | `/api/frame/dither` | `{method, saturation, contrast, autolevels, perceptual, serpentine, strength}` → how photos are dithered for this e-ink frame; `method`: floyd-steinberg, atkinson, sierra-lite, burkes, sierra, stucki, jarvis, bayer, noise |
+| PUT | `/api/images/{id}/dither` | `{dither: {…same…} or null}` → this photo's own dither settings on every e-ink frame (null: the frame's again) |
+| GET | `/api/frame/preview/{id}` | a photo as this e-ink frame shows it (PNG in the panel's colours); optional `method`, `saturation`, `contrast`, `autolevels`, `perceptual`, `serpentine`, `strength` to try other settings; `seen=<width>` scales it down in linear light, as the eye sees it |
 | POST | `/api/images/delete` | `{image_ids: []}` → delete several images |
 | GET | `/api/tags` | list all tags with counts |
 | PUT | `/api/images/{id}/tags` | `{tags: []}` → replace an image's tags |

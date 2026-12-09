@@ -558,14 +558,26 @@
     <summary>E-ink picture</summary>
     <div class="body">
       <div class="hint">The panel has only a few colours: the server mixes them in fine dot patterns (dithering).
-        Try settings on a photo here; the frame uses them once you save.</div>
+        Try settings on a photo here; save them for the frame, or for this one photo (on every e-ink frame).
+        The preview is scaled the way your eye blends the dots.</div>
       <div class="eink-grid">
         <div class="eink-controls">
           <label for="ditherMethod">Method</label>
           <select id="ditherMethod">
             <option value="floyd-steinberg">Floyd–Steinberg: fine, natural</option>
-            <option value="atkinson">Atkinson: crisper, calmer flat areas</option>
+            <option value="atkinson">Atkinson: crisper, calmer flat areas, clips lights and darks</option>
+            <option value="sierra-lite">Sierra Lite: like Floyd–Steinberg, a bit finer</option>
+            <option value="burkes">Burkes: smooth, wider spread</option>
+            <option value="sierra">Sierra: smooth, fewer patterns</option>
+            <option value="stucki">Stucki: smoothest gradients, softer detail</option>
+            <option value="jarvis">Jarvis–Judice–Ninke: very smooth, coarsest grain</option>
+            <option value="bayer">Bayer: regular cross-hatch pattern, rougher colours</option>
+            <option value="noise">Noise pattern: even, grainy texture, rougher colours</option>
           </select>
+          <label class="check" title="Fit the photo into the colours the panel can mix, spread the error in linear light and pick colours as the eye sees them (OKLab). Truer colours and tones, no colour running into its neighbours."><input id="ditherPerceptual" type="checkbox"> True colours (perceptual; recommended)</label>
+          <label class="check" title="Every other row right to left: breaks up worm-like patterns in error diffusion"><input id="ditherSerpentine" type="checkbox"> Serpentine rows</label>
+          <label for="ditherStrength">Strength <span id="ditherStrengthVal" class="muted"></span></label>
+          <input id="ditherStrength" type="range" min="0.3" max="1" step="0.05" title="How much of each pixel's colour error is passed on: less gives calmer, flatter areas">
           <label for="ditherSaturation">Colour <span id="ditherSaturationVal" class="muted"></span></label>
           <input id="ditherSaturation" type="range" min="0.5" max="2.5" step="0.05">
           <label for="ditherContrast">Contrast <span id="ditherContrastVal" class="muted"></span></label>
@@ -573,10 +585,16 @@
           <label class="check"><input id="ditherAutolevels" type="checkbox"> Auto levels (stretch dark photos)</label>
           <div class="row">
             <button id="ditherSaveBtn" type="button" class="primary" disabled>Save for this frame</button>
+            <button id="ditherPhotoBtn" type="button" disabled title="These settings for the photo in the preview, on every e-ink frame">Save for this photo</button>
             <button id="ditherResetBtn" type="button" disabled>Back to saved</button>
+          </div>
+          <div id="ditherPhotoNote" class="row" hidden>
+            <span class="muted">This photo has its own settings.</span>
+            <button id="ditherPhotoClearBtn" class="link" type="button">Use the frame's again</button>
           </div>
           <div class="row">
             <button id="ditherDefaultsBtn" class="link" type="button">Defaults</button>
+            <button id="ditherTrueBtn" class="link" type="button">True colours</button>
             <button id="ditherLivelyBtn" class="link" type="button">Lively (more colour and contrast)</button>
           </div>
         </div>
@@ -982,7 +1000,8 @@ function cardHtml(img) {
       '<span class="mark">✓</span>' +
       (nVersions > 1 ? '<button class="versions-badge" data-act="versions" type="button" title="This photo has ' +
         nVersions + ' versions (shapes); each frame gets the one that fits it best">' + nVersions + " versions</button>" : "") +
-      '<img src="' + (einkPreview && frameHas("dithered_images") ? einkPreviewUrl(img.id) : shown.thumb) +
+      '<img src="' + (einkPreview && frameHas("dithered_images")
+        ? einkPreviewUrl(img.id, null, galleryThumbWidth()) : shown.thumb) +
         '" loading="lazy" alt=""></div>' +
     '<div class="meta">' +
       '<div class="name" title="' + escapeHtml(img.name) + '">' + escapeHtml(img.name || "untitled") + "</div>" +
@@ -990,6 +1009,7 @@ function cardHtml(img) {
       '<div class="dims">' + shown.width + "×" + shown.height +
         (nVersions > 1 ? " · " + (shown.id === null ? "main" : "other") + " version" : "") +
         (img.taken ? ' · <span title="Taken">' + takenName(img.taken) + "</span>" : "") +
+        (img.dither && frameHas("dithered_images") ? ' · <span title="This photo has its own e-ink dither settings">own dither</span>' : "") +
         (img.location ? ' · <a class="place" href="' + mapUrl(img.location) + '" target="_blank" rel="noopener" ' +
           'title="Taken at ' + placeName(img.location) + ' (OpenStreetMap)">&#128205;&#xFE0E; map</a>' : "") + "</div>" +
       '<div class="tags">' + tagHtml +
@@ -1432,7 +1452,7 @@ async function loadFrameState() {
     loadFirmwareList();
     einkState = { dither: data.dither || null, mode: data.display_mode, border: data.border_color };
     savedDither = data.dither ? Object.assign({}, data.dither) : null;
-    if (savedDither) setDitherControls(savedDither);
+    if (savedDither) setDitherControls(effectiveDither());
     lastSavedBorder = borderColor;
     setOrientationRadio(data.orientation || "auto");
     frameAsleep = data.asleep ?? null;
@@ -2841,8 +2861,12 @@ $("#fwCancelBtn").addEventListener("click", async () => {
 // The server dithers photos for e-ink frames; these try settings out on one
 // photo (a preview made by the server) and save them for the frame. The
 // gallery can show every photo as the e-ink frame shows it.
-const DITHER_DEFAULTS = { method: "floyd-steinberg", saturation: 1.0, contrast: 1.0, autolevels: false };
-const DITHER_LIVELY = { method: "floyd-steinberg", saturation: 1.3, contrast: 1.1, autolevels: true };
+const DITHER_DEFAULTS = { method: "floyd-steinberg", saturation: 1.0, contrast: 1.0, autolevels: false,
+  perceptual: false, serpentine: false, strength: 1.0 };
+const DITHER_TRUE = { method: "floyd-steinberg", saturation: 1.15, contrast: 1.0, autolevels: false,
+  perceptual: true, serpentine: true, strength: 1.0 };
+const DITHER_LIVELY = { method: "floyd-steinberg", saturation: 1.4, contrast: 1.1, autolevels: true,
+  perceptual: true, serpentine: true, strength: 1.0 };
 let savedDither = null;    // as stored for the frame
 let einkState = null;      // what the frame's pictures depend on (for cache busting)
 let einkPreview = false;   // gallery shows e-ink previews
@@ -2855,20 +2879,50 @@ function ditherFromControls() {
     saturation: Number($("#ditherSaturation").value),
     contrast: Number($("#ditherContrast").value),
     autolevels: $("#ditherAutolevels").checked,
+    perceptual: $("#ditherPerceptual").checked,
+    serpentine: $("#ditherSerpentine").checked,
+    strength: Number($("#ditherStrength").value),
   };
 }
 
 function setDitherControls(d) {
+  d = Object.assign({}, DITHER_DEFAULTS, d || {});
   $("#ditherMethod").value = d.method;
   $("#ditherSaturation").value = d.saturation;
   $("#ditherContrast").value = d.contrast;
   $("#ditherAutolevels").checked = !!d.autolevels;
+  $("#ditherPerceptual").checked = !!d.perceptual;
+  $("#ditherSerpentine").checked = !!d.serpentine;
+  $("#ditherStrength").value = d.strength;
   ditherChanged(true);
 }
 
 function sameDither(a, b) {
-  return !!a && !!b && a.method === b.method && Math.abs(a.saturation - b.saturation) < 0.001 &&
-    Math.abs(a.contrast - b.contrast) < 0.001 && !!a.autolevels === !!b.autolevels;
+  if (!a || !b) return false;
+  a = Object.assign({}, DITHER_DEFAULTS, a);
+  b = Object.assign({}, DITHER_DEFAULTS, b);
+  return a.method === b.method && Math.abs(a.saturation - b.saturation) < 0.001 &&
+    Math.abs(a.contrast - b.contrast) < 0.001 && !!a.autolevels === !!b.autolevels &&
+    !!a.perceptual === !!b.perceptual && !!a.serpentine === !!b.serpentine &&
+    Math.abs(a.strength - b.strength) < 0.001;
+}
+
+/** The photo in the preview, and the settings it gets now (its own, else the frame's). */
+function ditherSampleImage() {
+  const id = ditherSample();
+  return images.find((i) => i.id === id) || null;
+}
+function effectiveDither() {
+  const img = ditherSampleImage();
+  return (img && img.dither) || savedDither;
+}
+
+/** A short code for a dither setting (part of preview URLs, against stale caches). */
+function ditherCode(d) {
+  if (!d) return "";
+  let h = 0;
+  for (const ch of JSON.stringify(Object.assign({}, DITHER_DEFAULTS, d))) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return h.toString(36);
 }
 
 /** Something the e-ink pictures depend on changed: new previews. */
@@ -2881,7 +2935,13 @@ function einkKey() {
   return encodeURIComponent(JSON.stringify(einkState || {}));
 }
 
-function einkPreviewUrl(imageId, dither) {
+/** Pixels across a gallery picture (for server-side scaling of e-ink previews). */
+function galleryThumbWidth() {
+  const card = document.querySelector("#gallery .card .imgwrap");
+  return Math.max(120, (card ? card.clientWidth : 240) * (window.devicePixelRatio || 1));
+}
+
+function einkPreviewUrl(imageId, dither, seen) {
   let url = withFrame("/api/frame/preview/" + imageId) + "&k=" + einkKey();
   // A caption drawn in changes the picture: part of the (cache) URL.
   const img = images.find((i) => i.id === imageId);
@@ -2890,10 +2950,15 @@ function einkPreviewUrl(imageId, dither) {
     for (const ch of img.caption) h = (h * 31 + ch.codePointAt(0)) >>> 0;
     url += "&c=" + h.toString(36);
   }
+  if (img && img.dither) url += "&pd=" + ditherCode(img.dither);
   if (dither) {
     url += "&method=" + dither.method + "&saturation=" + dither.saturation +
-      "&contrast=" + dither.contrast + "&autolevels=" + dither.autolevels;
+      "&contrast=" + dither.contrast + "&autolevels=" + dither.autolevels +
+      "&perceptual=" + dither.perceptual + "&serpentine=" + dither.serpentine + "&strength=" + dither.strength;
   }
+  // Scaled by the server the way the eye blends the dots (a browser would
+  // scale in sRGB: darker, off-colour).
+  if (seen) url += "&seen=" + Math.ceil(seen / 40) * 40;  // a few sizes, so they cache
   return url;
 }
 
@@ -2910,9 +2975,14 @@ function ditherChanged(immediate) {
   const d = ditherFromControls();
   $("#ditherSaturationVal").textContent = "×" + d.saturation.toFixed(2);
   $("#ditherContrastVal").textContent = "×" + d.contrast.toFixed(2);
-  const dirty = !!savedDither && !sameDither(d, savedDither);
-  $("#ditherSaveBtn").disabled = !dirty;
+  $("#ditherStrengthVal").textContent = Math.round(d.strength * 100) + "%";
+  const img = ditherSampleImage();
+  const effective = effectiveDither();
+  const dirty = !!effective && !sameDither(d, effective);
+  $("#ditherSaveBtn").disabled = !!savedDither && sameDither(d, savedDither) && !(img && img.dither);
+  $("#ditherPhotoBtn").disabled = !img || (!!img.dither && sameDither(d, img.dither));
   $("#ditherResetBtn").disabled = !dirty;
+  $("#ditherPhotoNote").hidden = !(img && img.dither);
   clearTimeout(ditherTimer);
   ditherTimer = setTimeout(renderDitherPreview, immediate ? 0 : 350);
 }
@@ -2922,7 +2992,8 @@ function renderDitherPreview() {
   const id = ditherSample();
   const img = images.find((i) => i.id === id);
   $("#ditherPreviewName").textContent = img ? (img.name || "untitled") : "no photos";
-  if (img) $("#ditherPreview").src = einkPreviewUrl(id, ditherFromControls());
+  const box = $("#ditherPreview").parentElement.clientWidth || 300;
+  if (img) $("#ditherPreview").src = einkPreviewUrl(id, ditherFromControls(), box * (window.devicePixelRatio || 1));
   else $("#ditherPreview").removeAttribute("src");
 }
 
@@ -2930,26 +3001,48 @@ function stepDitherSample(delta) {
   if (!images.length) return;
   const i = Math.max(0, images.findIndex((x) => x.id === ditherSample()));
   ditherSampleId = images[(i + delta + images.length) % images.length].id;
-  renderDitherPreview();
+  setDitherControls(effectiveDither());  // what this photo gets now
 }
 
-for (const id of ["#ditherMethod", "#ditherAutolevels"]) {
+for (const id of ["#ditherMethod", "#ditherAutolevels", "#ditherPerceptual", "#ditherSerpentine"]) {
   $(id).addEventListener("change", () => ditherChanged(true));
 }
-for (const id of ["#ditherSaturation", "#ditherContrast"]) {
+for (const id of ["#ditherSaturation", "#ditherContrast", "#ditherStrength"]) {
   $(id).addEventListener("input", () => ditherChanged(false));
 }
 $("#ditherPrevBtn").addEventListener("click", () => stepDitherSample(-1));
 $("#ditherNextBtn").addEventListener("click", () => stepDitherSample(1));
-$("#ditherResetBtn").addEventListener("click", () => { if (savedDither) setDitherControls(savedDither); });
+$("#ditherResetBtn").addEventListener("click", () => { if (effectiveDither()) setDitherControls(effectiveDither()); });
 $("#ditherDefaultsBtn").addEventListener("click", () => setDitherControls(DITHER_DEFAULTS));
+$("#ditherTrueBtn").addEventListener("click", () => setDitherControls(DITHER_TRUE));
+async function savePhotoDither(img, dither) {
+  try {
+    const data = await sendJson("/api/images/" + img.id + "/dither", "PUT", { dither });
+    img.dither = data.dither;
+    setDitherControls(effectiveDither());
+    await syncVersion();
+    if (einkPreview) renderGallery();
+    toast(data.dither ? "This photo now has its own dither settings (on every e-ink frame)"
+      : "This photo uses the frame's dither settings again", "ok");
+  } catch (err) {
+    toast("Could not save the photo's dither settings: " + err.message, "error");
+  }
+}
+$("#ditherPhotoBtn").addEventListener("click", () => {
+  const img = ditherSampleImage();
+  if (img) savePhotoDither(img, ditherFromControls());
+});
+$("#ditherPhotoClearBtn").addEventListener("click", () => {
+  const img = ditherSampleImage();
+  if (img) savePhotoDither(img, null);
+});
 $("#ditherLivelyBtn").addEventListener("click", () => setDitherControls(DITHER_LIVELY));
 $("#ditherSaveBtn").addEventListener("click", async () => {
   try {
     const data = await sendJson(withFrame("/api/frame/dither"), "PUT", ditherFromControls());
     savedDither = data.dither;
     if (einkState) einkState.dither = data.dither;
-    setDitherControls(savedDither);
+    setDitherControls(effectiveDither());
     await syncVersion();
     if (einkPreview) renderGallery();
     toast("Dither settings saved: the frame uses them from its next photo", "ok");
