@@ -107,7 +107,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 45
+SERVER_VERSION = 46
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -696,11 +696,20 @@ def orientation_lock(state) -> str:
 
 # ---- frame types -----------------------------------------------------------
 #
-# A frame reports its platform ("android" for the app; e.g. "esp32" later) and
+# A frame reports its platform ("android" for the app, "esp32" or "esp8266"
+# for the e-ink firmware) and
 # its display: "lcd" (full colour) or "eink" with the colours it can show.
 # Frames that never reported one are the Android app (older builds).
 
-KNOWN_PLATFORMS = {"android", "esp32"}
+KNOWN_PLATFORMS = {"android", "esp32", "esp8266"}
+# Platforms that run MemoryLink's own firmware (updates over the air); the
+# firmware's marker names its target: "<platform>-eink".
+FIRMWARE_PLATFORMS = {"esp32", "esp8266"}
+
+
+def firmware_target(state) -> str | None:
+    platform = frame_platform(state)
+    return f"{platform}-eink" if platform in FIRMWARE_PLATFORMS else None
 KNOWN_DISPLAYS = {"lcd", "eink"}
 
 
@@ -739,7 +748,7 @@ def frame_features(state) -> dict:
         "bluetooth": android,
         "dithered_images": frame_display_type(state) == "eink",
         # Firmware over the air (ESP32 frames; the web app uploads a .bin).
-        "firmware_updates": frame_platform(state) == "esp32",
+        "firmware_updates": frame_platform(state) in FIRMWARE_PLATFORMS,
         # A slow pan needs a screen that redraws smoothly: not e-ink.
         "panning": frame_display_type(state) != "eink",
         # Captions on the frame: Android draws them, e-ink gets them drawn in.
@@ -3129,7 +3138,8 @@ FIRMWARE_MAX_BYTES = 0x1E0000
 _FW_MARKER = re.compile(
     rb"MemoryLinkFW:(\d{1,9}):([0-9A-Za-z.+\-]{1,32}):([a-z0-9\-]{1,32})(?::(generic|custom))?\x00"
 )
-FIRMWARE_ARTIFACT = "memorylink-esp32-eink-firmware"
+# GitHub Actions artifacts: memorylink-<target>-firmware (one per chip).
+FIRMWARE_TARGETS = ("esp32-eink", "esp8266-eink")
 GENERIC_NEEDS_NVS = ("keeps its settings in its firmware (older than 0.5.0), so a generic firmware would "
                      "lose its Wi-Fi and server settings: install a custom 0.5.0 or newer first")
 
@@ -3156,13 +3166,15 @@ def firmware_defaults(info: dict) -> dict:
 
 
 def firmware_offer(state) -> dict | None:
-    """What an ESP32 frame should install now, or None."""
-    if frame_platform(state) != "esp32" or not state["fw_sha256"]:
+    """What an ESP32/ESP8266 frame should install now, or None."""
+    if firmware_target(state) is None or not state["fw_sha256"]:
         return None
     if state["fw_status"] not in ("pending", "installing"):
         return None
     info = firmware_info(state["fw_sha256"])
     if info is None or (info.get("kind") == "generic" and not settings_in_nvs(state)):
+        return None
+    if info.get("target") != firmware_target(state):  # never an ESP32 build on an ESP8266
         return None
     return {
         "url": f"/firmware/{info['sha256']}.bin",
@@ -3204,7 +3216,7 @@ def store_firmware(data: bytes, name: str, source: str) -> dict:
     if len(data) > FIRMWARE_MAX_BYTES:
         raise HTTPException(status_code=413, detail="Too large for an OTA slot (max 1,966,080 bytes)")
     if len(data) < 1024 or data[0] != 0xE9:
-        raise HTTPException(status_code=400, detail="Not an ESP32 firmware image (.pio/build/esp32dev/firmware.bin)")
+        raise HTTPException(status_code=400, detail="Not an ESP32/ESP8266 firmware image (.pio/build/<board>/firmware.bin)")
     m = _FW_MARKER.search(data)
     if not m:
         raise HTTPException(status_code=400, detail="Not MemoryLink e-ink firmware (no version marker; 0.4.0 or newer)")
@@ -3236,14 +3248,15 @@ async def api_upload_firmware(file: UploadFile = File(...)):
     return {"ok": True, "firmware": store_firmware(data, file.filename or "firmware.bin", "upload")}
 
 
-def latest_firmware_artifact(token: str) -> dict:
+def latest_firmware_artifact(token: str, target: str = "esp32-eink") -> dict:
+    name = f"memorylink-{target}-firmware"
     data = github_json(
-        f"{GITHUB_API}/repos/{GITHUB_REPO}/actions/artifacts?name={FIRMWARE_ARTIFACT}&per_page=50",
+        f"{GITHUB_API}/repos/{GITHUB_REPO}/actions/artifacts?name={name}&per_page=50",
         token,
     )
     best = None
     for artifact in data.get("artifacts", []):
-        if artifact.get("expired") or artifact.get("name") != FIRMWARE_ARTIFACT:
+        if artifact.get("expired") or artifact.get("name") != name:
             continue
         branch = (artifact.get("workflow_run") or {}).get("head_branch")
         if branch and branch != "main":
@@ -3251,18 +3264,21 @@ def latest_firmware_artifact(token: str) -> dict:
         if best is None or (artifact.get("created_at") or "") > (best.get("created_at") or ""):
             best = artifact
     if best is None:
-        raise HTTPException(status_code=404, detail="No ESP32 firmware artifact found on GitHub")
+        raise HTTPException(status_code=404, detail=f"No {name} artifact found on GitHub")
     return best
 
 
 @app.post("/api/firmware/github")
-def api_firmware_from_github():
-    """Fetch the firmware GitHub Actions built last (a generic one) and
-    store it like an uploaded one."""
+def api_firmware_from_github(target: str = "esp32-eink"):
+    """Fetch the firmware GitHub Actions built last (a generic one) for a
+    chip (target esp32-eink or esp8266-eink) and store it like an uploaded
+    one."""
+    if target not in FIRMWARE_TARGETS:
+        raise HTTPException(status_code=400, detail="target must be " + " or ".join(FIRMWARE_TARGETS))
     token = github_token()
     if token is None:
         raise HTTPException(status_code=400, detail="No GitHub token configured")
-    artifact = latest_firmware_artifact(token)
+    artifact = latest_firmware_artifact(token, target)
     download = DATA_DIR / f"github_fw_{secrets.token_hex(4)}.tmp"
     try:
         download_github_artifact(artifact, token, download)
@@ -3282,6 +3298,8 @@ def api_firmware_from_github():
     run = artifact.get("workflow_run") or {}
     sha = (run.get("head_sha") or "")[:7]
     info = store_firmware(data, f"GitHub build {sha or artifact.get('id')}", "github")
+    if info.get("target") != target:
+        raise HTTPException(status_code=502, detail=f"The artifact holds {info.get('target')} firmware, not {target}")
     return {"ok": True, "firmware": info}
 
 
@@ -3306,8 +3324,8 @@ class FirmwarePushRequest(BaseModel):
 
 @app.post("/api/frame/firmware")
 def api_push_firmware(req: FirmwarePushRequest, frame_id: str = FRAME_ID):
-    """Offer firmware to this ESP32 frame (or every ESP32 frame); each
-    installs it when it next wakes up."""
+    """Offer firmware to this frame (or every frame with the same chip);
+    each installs it when it next wakes up."""
     info = firmware_info(req.sha256)
     if info is None:
         raise HTTPException(status_code=404, detail="Firmware not found")
@@ -3316,14 +3334,18 @@ def api_push_firmware(req: FirmwarePushRequest, frame_id: str = FRAME_ID):
     with db_conn() as db:
         if req.all_frames:
             states = [s for s in db.execute("SELECT * FROM frame_state").fetchall()
-                      if frame_platform(s) == "esp32"]
+                      if firmware_target(s) == info.get("target")]
             if generic:
                 skipped = [s["id"] for s in states if not settings_in_nvs(s)]
                 states = [s for s in states if settings_in_nvs(s)]
         else:
             states = [ensure_frame(db, frame_id)]
-            if frame_platform(states[0]) != "esp32":
-                raise HTTPException(status_code=400, detail="Firmware is for ESP32 frames")
+            target = firmware_target(states[0])
+            if target is None:
+                raise HTTPException(status_code=400, detail="This frame doesn't take firmware updates")
+            if info.get("target") != target:
+                raise HTTPException(status_code=400, detail=f"This is {info.get('target')} firmware; "
+                                                            f"this frame needs {target}")
             if generic and not settings_in_nvs(states[0]):
                 raise HTTPException(status_code=400, detail="This frame " + GENERIC_NEEDS_NVS)
         for st in states:
@@ -4206,9 +4228,9 @@ def api_frame_heartbeat(
                 if re.fullmatch(r"#[0-9a-fA-F]{6}", c.strip())
             ][:256]
             kind_updates["display_colors"] = json.dumps(colors) if colors else None
-        # ESP32 frames from 0.5.0 keep their settings in NVS and say so;
-        # an older (or downgraded) one doesn't.
-        if (platform or "").strip().lower() == "esp32":
+        # ESP32 frames from 0.5.0 (and ESP8266 ones) keep their settings in
+        # NVS / LittleFS and say so; an older (or downgraded) one doesn't.
+        if (platform or "").strip().lower() in FIRMWARE_PLATFORMS:
             kind_updates["fw_settings"] = "nvs" if settings == "nvs" else None
         if device_model is not None:
             kind_updates["device_model"] = device_model.strip()[:80] or None
