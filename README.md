@@ -38,9 +38,9 @@ update status are per frame.
   common formats (JPEG/PNG/WebP/GIF/BMP). The new photos are selected right
   after the upload so they can be tagged in one go. Files that are not images
   are skipped and named in the message.
-- **Frame firmware** (ESP32 frames, firmware 0.4.0 or newer) — fetch the
-  latest *generic* firmware GitHub Actions built (with the GitHub token, like
-  the APK), or upload a *custom* `firmware.bin` built with the frame's own
+- **Frame firmware** (ESP32 frames with firmware 0.4.0 or newer, ESP8266
+  frames) — fetch the latest *generic* firmware GitHub Actions built for the
+  frame's chip (with the GitHub token, like the APK), or upload a *custom* `firmware.bin` built with the frame's own
   `config.h`; the frame installs it over Wi-Fi when it next wakes up and the
   web app shows *Installed* or why it failed. A generic firmware has no
   settings of its own, so it is only offered to frames that report theirs
@@ -190,7 +190,7 @@ and combined again like any other.
 | POST | `/api/images/taken` | `{image_ids: [], taken: "YYYY-MM-DD" or null}` → set or clear when photos were taken |
 | POST | `/api/firmware` | upload an ESP32 `firmware.bin` (multipart `file`; checked for the MemoryLink e-ink version marker) |
 | GET | `/api/firmware` | stored firmware files (`kind`: generic/custom, `source`: upload/github) |
-| POST | `/api/firmware/github` | fetch the latest `memorylink-esp32-eink-firmware` artifact (main branch) from GitHub and store it |
+| POST | `/api/firmware/github` | `?target=esp32-eink` (default) or `esp8266-eink`: fetch the latest `memorylink-<target>-firmware` artifact (main branch) from GitHub and store it. Firmware is only offered to frames with the chip its marker names |
 | POST | `/api/frame/firmware` | `{sha256, all_frames}` → offer firmware to this ESP32 frame (or all); it installs it when it wakes up. Generic firmware: 400 for a frame without `settings=nvs`; with `all_frames` such frames are listed in `skipped` |
 | DELETE | `/api/frame/firmware` | stop offering firmware to this frame |
 | GET | `/firmware/{sha256}.bin` | the firmware file (frames download it from here) |
