@@ -108,7 +108,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 47
+SERVER_VERSION = 48
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -698,15 +698,15 @@ def orientation_lock(state) -> str:
 
 # ---- frame types -----------------------------------------------------------
 #
-# A frame reports its platform ("android" for the app, "esp32" or "esp8266"
-# for the e-ink firmware) and
+# A frame reports its platform ("android" for the app; "esp32", "esp32c3",
+# "esp32s3" or "esp8266" for the e-ink firmware) and
 # its display: "lcd" (full colour) or "eink" with the colours it can show.
 # Frames that never reported one are the Android app (older builds).
 
-KNOWN_PLATFORMS = {"android", "esp32", "esp8266"}
+KNOWN_PLATFORMS = {"android", "esp32", "esp32c3", "esp32s3", "esp8266"}
 # Platforms that run MemoryLink's own firmware (updates over the air); the
 # firmware's marker names its target: "<platform>-eink".
-FIRMWARE_PLATFORMS = {"esp32", "esp8266"}
+FIRMWARE_PLATFORMS = {"esp32", "esp32c3", "esp32s3", "esp8266"}
 
 
 def firmware_target(state) -> str | None:
@@ -3141,7 +3141,7 @@ _FW_MARKER = re.compile(
     rb"MemoryLinkFW:(\d{1,9}):([0-9A-Za-z.+\-]{1,32}):([a-z0-9\-]{1,32})(?::(generic|custom))?\x00"
 )
 # GitHub Actions artifacts: memorylink-<target>-firmware (one per chip).
-FIRMWARE_TARGETS = ("esp32-eink", "esp8266-eink")
+FIRMWARE_TARGETS = ("esp32-eink", "esp32c3-eink", "esp32s3-eink", "esp8266-eink")
 GENERIC_NEEDS_NVS = ("keeps its settings in its firmware (older than 0.5.0), so a generic firmware would "
                      "lose its Wi-Fi and server settings: install a custom 0.5.0 or newer first")
 

@@ -2772,10 +2772,10 @@ function renderFirmwareSettings(nvs) {
 /** The firmware target of the selected frame ("esp32-eink", "esp8266-eink"). */
 function firmwareTarget() {
   const platform = frameKindInfo && frameKindInfo.platform;
-  return (platform === "esp8266" ? "esp8266" : "esp32") + "-eink";
+  return (["esp8266", "esp32c3", "esp32s3"].includes(platform) ? platform : "esp32") + "-eink";
 }
 function chipName() {
-  return firmwareTarget() === "esp8266-eink" ? "ESP8266" : "ESP32";
+  return PLATFORM_NAMES[firmwareTarget().replace("-eink", "")] || "ESP32";
 }
 
 function renderFirmwareList() {
@@ -3207,7 +3207,8 @@ function frameHas(feature) {
   return !frameKindInfo || !frameKindInfo.features || frameKindInfo.features[feature] !== false;
 }
 
-const PLATFORM_NAMES = { android: "Android app", esp32: "ESP32", esp8266: "ESP8266" };
+const PLATFORM_NAMES = { android: "Android app", esp32: "ESP32", esp32c3: "ESP32-C3", esp32s3: "ESP32-S3",
+  esp8266: "ESP8266" };
 
 function describeFrameKind(kind) {
   if (!kind) return "";
