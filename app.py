@@ -22,6 +22,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import secrets
 import shutil
@@ -39,7 +40,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 import eink_dither
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
@@ -107,7 +108,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 46
+SERVER_VERSION = 47
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -139,6 +140,7 @@ app = FastAPI(title="MemoryLink Photoframe Server")
 FRAME_ROUTES = [
     ("GET", "/api/health"),
     ("GET", "/api/frame/current"),
+    ("GET", "/api/frame/wake"),
     ("GET", "/api/frame/wait"),
     ("POST", "/api/frame/shown"),
     ("POST", "/api/frame/heartbeat"),
@@ -154,7 +156,7 @@ FRAME_ROUTES = [
 
 # Requests that are a frame speaking for itself (these carry frame_id).
 FRAME_SELF_PATHS = {
-    "/api/frame/current", "/api/frame/wait", "/api/frame/shown",
+    "/api/frame/current", "/api/frame/wake", "/api/frame/wait", "/api/frame/shown",
     "/api/frame/heartbeat", "/api/update", "/api/frame/update-result",
 }
 
@@ -4007,15 +4009,20 @@ def api_frame_image(
     small microcontroller can stream it straight to the panel."""
     with db_conn() as db:
         state = ensure_frame(db, frame_id)
-    kind = frame_kind(state)
-    colors = kind["colors"]
-    path = eink_picture(state, image_id)
     if rotate not in (0, 90, 180, 270):
         raise HTTPException(status_code=400, detail="rotate must be 0, 90, 180 or 270")
     if format not in ("png", "raw4"):
         raise HTTPException(status_code=400, detail="format must be png or raw4")
+    out = turned_picture(state, image_id, format, rotate)
+    return FileResponse(out, media_type="application/octet-stream" if format == "raw4" else "image/png")
+
+
+def turned_picture(state, image_id: int, format: str, rotate: int) -> Path:
+    """The e-ink picture turned for the panel, as PNG or raw4 (cached)."""
+    colors = frame_kind(state)["colors"]
+    path = eink_picture(state, image_id)
     if rotate == 0 and format == "png":
-        return FileResponse(path, media_type="image/png")
+        return path
     out = path.with_name(f"{path.stem}_r{rotate}.{'bin' if format == 'raw4' else 'png'}")
     if not out.is_file():
         with Image.open(path) as dithered:
@@ -4039,7 +4046,142 @@ def api_frame_image(
                 packed += bytes((row_bytes[i] << 4) | row_bytes[i + 1] for i in range(0, len(row_bytes), 2))
             tmp.write_bytes(bytes(packed))
         tmp.replace(out)
-    return FileResponse(out, media_type="application/octet-stream" if format == "raw4" else "image/png")
+    return out
+
+
+# ---- the e-ink frame's wake-up: one request ----------------------------------
+#
+# A small microcontroller (the ESP8266 above all) spends most of its battery
+# on Wi-Fi and TLS handshakes. So everything it needs on a wake-up comes in
+# one request: it says what it is (the heartbeat's values) and what it shows;
+# the answer is one line of JSON (what to do, how long to sleep) and, if
+# there is a picture to draw, the picture right after it, ready for the
+# panel: its two passes one after the other, each 2 bits per pixel, four
+# pixels per byte (first pixel in the top bits), with the colour map the
+# frame sent for each pass. The frame only copies bytes to the panel, needs
+# no memory for a second pass, and downloads it once.
+
+def parse_pass_maps(maps: str, colors: int) -> list[list[int]]:
+    """"0123..,0123..": per pass the 2-bit value for each palette colour."""
+    parts = maps.split(",")
+    if len(parts) != 2 or any(len(p) != colors or any(c not in "0123" for c in p) for p in parts):
+        raise HTTPException(status_code=400,
+                            detail=f"maps must be two comma-separated strings of {colors} digits 0-3")
+    return [[int(c) for c in p] for p in parts]
+
+
+def pass_picture(raw_path: Path, maps: str, pass_maps: list[list[int]]) -> Path:
+    """raw4 (two pixels per byte) -> the panel's two passes (cached)."""
+    out = raw_path.with_name(f"{raw_path.stem}_p{maps.replace(',', '-')}.bin")
+    if out.is_file():
+        return out
+    raw = raw_path.read_bytes()
+    data = bytearray()
+    for m in pass_maps:
+        # Each raw4 byte (2 pixels) -> 4 bits; two of them -> one panel byte.
+        nib = bytes(((m[b >> 4] if (b >> 4) < len(m) else 1) << 2) | (m[b & 15] if (b & 15) < len(m) else 1)
+                    for b in range(256))
+        hi = bytes((v << 4) & 0xFF for v in nib)
+        four = raw.translate(nib)
+        shifted = raw.translate(hi)
+        n = len(raw) // 2
+        joined = (int.from_bytes(shifted[0::2][:n], "big") | int.from_bytes(four[1::2][:n], "big"))
+        data += joined.to_bytes(n, "big")
+    tmp = out.with_suffix(".part")
+    tmp.write_bytes(bytes(data))
+    tmp.replace(out)
+    return out
+
+
+def pick_for_frame(st: dict, showing: int) -> int | None:
+    """The photo a slideshow frame shows next (as the ESP firmware picked it)."""
+    if st.get("mode") == "single" and st.get("image"):
+        return st["image"]["id"]
+    ids = [img["id"] for img in st.get("images") or []]
+    if not ids:
+        return None
+    if st.get("random"):
+        others = [i for i in ids if i != showing]
+        return random.choice(others or ids)
+    if showing in ids:
+        return ids[(ids.index(showing) + 1) % len(ids)]
+    return ids[0]
+
+
+@app.get("/api/frame/wake")
+def api_frame_wake(
+    frame_id: str = FRAME_ID,
+    showing: int = -1,
+    rotate: int = 0,
+    maps: str | None = None,
+    refresh: bool = False,
+    max_sleep: int | None = None,
+    version_code: int | None = None,
+    version_name: str | None = None,
+    screen_width: int | None = None,
+    screen_height: int | None = None,
+    platform: str | None = None,
+    display_type: str | None = None,
+    display_colors: str | None = None,
+    device_model: str | None = None,
+    os_version: str | None = None,
+    settings: str | None = None,
+):
+    """An e-ink frame's wake-up in one request (see above).
+
+    showing: the photo on its screen (-1: none); refresh: draw it again
+    even if nothing changed (the panel's daily refresh); max_sleep: the
+    longest the frame will sleep (until its daily refresh), so the web app
+    knows when to expect it. The JSON line: mode, interval_seconds,
+    sleep_seconds, firmware (an offer: install that first, no picture) and
+    picture ({id, bytes}) when a picture follows."""
+    if rotate not in (0, 90, 180, 270):
+        raise HTTPException(status_code=400, detail="rotate must be 0, 90, 180 or 270")
+    api_frame_heartbeat(
+        version_code=version_code, version_name=version_name, screen_width=screen_width,
+        screen_height=screen_height, asleep=False, frame_id=frame_id, platform=platform,
+        display_type=display_type, display_colors=display_colors, device_model=device_model,
+        os_version=os_version, settings=settings,
+    )
+    st = build_frame_state(frame_id)
+    interval = int(st.get("interval_seconds") or 600)
+    sleep = min(interval, max_sleep) if max_sleep and max_sleep > 0 else interval
+    head = {"mode": st.get("mode"), "interval_seconds": interval, "sleep_seconds": sleep,
+            "firmware": st.get("firmware"), "picture": None}
+    picture = None
+    if not st.get("firmware"):
+        pick = pick_for_frame(st, showing)
+        if pick is None and refresh and showing >= 0:
+            pick = showing
+        if pick is not None and (pick != showing or refresh):
+            with db_conn() as db:
+                state = ensure_frame(db, frame_id)
+                exists = db.execute("SELECT 1 FROM images WHERE id = ?", (pick,)).fetchone()
+            if exists:
+                colors = frame_kind(state)["colors"]
+                pass_maps = parse_pass_maps(maps or "", len(colors))
+                raw = turned_picture(state, pick, "raw4", rotate)
+                picture = pass_picture(raw, maps, pass_maps)
+                head["picture"] = {"id": pick, "bytes": picture.stat().st_size}
+                with db_conn() as db:
+                    db.execute("UPDATE frame_state SET shown_image_id = ?, shown_at = ? WHERE id = ?",
+                               (pick, now(), state["id"]))
+        if head["picture"] is None:
+            head["showing"] = showing  # nothing new: keep what is on the screen
+    # When it will check in again (as the heartbeat's sleep_seconds).
+    api_frame_heartbeat(frame_id=frame_id, sleep_seconds=sleep)
+    line = (json.dumps(head, separators=(",", ":")) + "\n").encode()
+
+    def body():
+        yield line
+        if picture is not None:
+            with open(picture, "rb") as f:
+                while chunk := f.read(16384):
+                    yield chunk
+
+    size = len(line) + (picture.stat().st_size if picture is not None else 0)
+    return StreamingResponse(body(), media_type="application/octet-stream",
+                             headers={"Content-Length": str(size), "Cache-Control": "no-store"})
 
 
 @app.get("/api/frame/current")
