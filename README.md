@@ -232,6 +232,7 @@ and combined again like any other.
 | PUT | `/api/frame/display` | `{display_mode}`: `fill`, `fit`, `blur` or `pan` |
 | PUT | `/api/frame/blur` | older form: `{blur_background: bool}` → `blur` or `fit` |
 | POST | `/api/frame/heartbeat` | `?version_code=…&version_name=…&screen_width=…&screen_height=…&asleep=…` → mark frame alive and report its build, screen size and whether it sleeps; ESP32 frames add `settings=nvs` when their settings survive a firmware update (shown as `settings_in_nvs` in the frame state) |
+| GET | `/api/frame/wake` | an e-ink frame's whole wake-up in one request: the heartbeat's values plus `showing` (photo on its screen), `rotate`, `maps` (per pass the 2-bit value of each palette colour, e.g. `112310,011321`), `refresh` (redraw anyway) and `max_sleep`. Answer: one JSON line (`mode`, `interval_seconds`, `sleep_seconds`, `firmware` offer, `picture` `{id, bytes}`), then, if `picture`, its two panel passes (2 bits per pixel, 4 pixels per byte) ready to stream to the panel (firmware 0.7.0 and newer) |
 | POST | `/api/frame/restart` | increment the frame restart command id |
 | POST | `/api/frame/shown` | `{image_id}` → record which image the frame is actually displaying |
 | POST | `/api/edit/combine` | `{image_ids: []}` → 1080×1920 stack |
