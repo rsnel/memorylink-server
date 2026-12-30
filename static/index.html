@@ -802,6 +802,7 @@ let frameOnline = false;
 // When a sleeping frame (e-ink) said it will check in again (ISO time), while
 // it is quiet and not late yet; null otherwise.
 let frameCheckinAt = null;
+let frameKindInfo = null;    // the selected frame's kind (display type, colours)
 let frameBatteryLow = false;  // brown-outs: batteries low (cleared by a power-on)
 
 /** "14:05", or "Tue 14:05" when it isn't today. */
@@ -988,12 +989,24 @@ function shapeName(w, h) {
   return r > 1 ? "landscape" : "portrait";
 }
 
+// Is the frame's last photo still on its screen? Yes while it is online or
+// sleeping until a check-in; an e-ink screen keeps its picture even
+// without power, so for e-ink always.
+function photoOnFrame() {
+  return frameOnline || !!frameCheckinAt ||
+    !!(frameKindInfo && frameKindInfo.display_type === "eink");
+}
+
+function refreshShownBadge() {
+  updateShownBadge(shownId, photoOnFrame() ? shownId : null);
+}
+
 function cardHtml(img) {
   const tagHtml = img.tags.map((t) =>
     '<span class="tag">' + escapeHtml(t) +
     '<button class="tag-x" data-tag="' + escapeHtml(t) + '" title="Remove tag" type="button">×</button></span>'
   ).join("");
-  const isShown = frameOnline && img.id === shownId;
+  const isShown = photoOnFrame() && img.id === shownId;
   // With several versions the card shows the one this frame shape gets.
   const shown = bestVersion(img, galleryScreen);
   const nVersions = versionsOf(img).length;
@@ -1029,7 +1042,7 @@ function cardHtml(img) {
 function makeCard(img) {
   const card = document.createElement("div");
   card.className = "card" + (selected.has(img.id) ? " selected" : "") +
-    (frameOnline && img.id === shownId ? " onframe" : "");
+    (photoOnFrame() && img.id === shownId ? " onframe" : "");
   card.dataset.id = img.id;
   card.draggable = true;
   card.innerHTML = cardHtml(img);
@@ -1216,6 +1229,8 @@ async function switchFrame(id) {
   stateVersion = null;
   shownId = null;
   frameOnline = false;
+  frameCheckinAt = null;
+  frameKindInfo = null;
   updateFrameStatus();
   const selectedFrame = frames.find((f) => f.id === id);
   if (selectedFrame) {
@@ -1499,13 +1514,14 @@ async function refreshStatus() {
     frameCheckinAt = data.checkin_at || null;
     frameBatteryLow = !!data.battery_low;
     updateFrameStatus();
+    refreshShownBadge();
   }
   if ((next !== shownId || nextOnline !== frameOnline) && !draggedCard) {
     const previous = shownId;
     shownId = next;
     frameOnline = nextOnline;
     updateFrameStatus();
-    updateShownBadge(previous, frameOnline ? shownId : null);
+    updateShownBadge(previous, photoOnFrame() ? shownId : null);
   }
   if ((data.asleep ?? null) !== frameAsleep) {
     frameAsleep = data.asleep ?? null;
@@ -3213,7 +3229,6 @@ $("#mergeVersionsBtn").addEventListener("click", async () => {
 // ---- frame types ----
 // What kind of frame is selected (platform, display), and what the web app
 // offers for it: controls of other features are hidden.
-let frameKindInfo = null;
 
 function frameHas(feature) {
   return !frameKindInfo || !frameKindInfo.features || frameKindInfo.features[feature] !== false;
@@ -3238,6 +3253,7 @@ function describeFrameKind(kind) {
 
 function applyFrameKind(kind) {
   frameKindInfo = kind || null;
+  refreshShownBadge();
   const el = $("#frameKind");
   el.textContent = describeFrameKind(kind);
   el.querySelectorAll(".swatch").forEach((s) => s.remove());
