@@ -108,7 +108,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 48
+SERVER_VERSION = 49
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -572,6 +572,12 @@ def init_db() -> None:
             db.execute("ALTER TABLE frame_state ADD COLUMN dither_settings TEXT NOT NULL DEFAULT '{}'")
         if "orientation_lock" not in cols:
             db.execute("ALTER TABLE frame_state ADD COLUMN orientation_lock TEXT NOT NULL DEFAULT 'auto'")
+        if "brownouts" not in cols:
+            # Battery frames (ESP32): the brown-out resets the frame counted
+            # (last report), and since when its batteries look low (a new
+            # brown-out; cleared by a real power-on: new batteries).
+            db.execute("ALTER TABLE frame_state ADD COLUMN brownouts INTEGER")
+            db.execute("ALTER TABLE frame_state ADD COLUMN battery_low_at TEXT")
         for column, ddl in (
             ("sleep_cmd", "TEXT NOT NULL DEFAULT ''"),
             ("sleep_cmd_id", "INTEGER NOT NULL DEFAULT 0"),
@@ -1138,7 +1144,9 @@ def frame_online(state) -> bool:
 
 def presence_fields(state) -> dict:
     presence, checkin = frame_presence(state)
-    return {"online": presence == "online", "presence": presence, "checkin_at": checkin}
+    low = state["battery_low_at"] if "battery_low_at" in state.keys() else None
+    return {"online": presence == "online", "presence": presence, "checkin_at": checkin,
+            "battery_low": bool(low), "battery_low_at": low}
 
 
 def server_files_version() -> int:
@@ -4126,6 +4134,8 @@ def api_frame_wake(
     device_model: str | None = None,
     os_version: str | None = None,
     settings: str | None = None,
+    brownouts: int | None = None,
+    reset: str | None = None,
 ):
     """An e-ink frame's wake-up in one request (see above).
 
@@ -4141,7 +4151,7 @@ def api_frame_wake(
         version_code=version_code, version_name=version_name, screen_width=screen_width,
         screen_height=screen_height, asleep=False, frame_id=frame_id, platform=platform,
         display_type=display_type, display_colors=display_colors, device_model=device_model,
-        os_version=os_version, settings=settings,
+        os_version=os_version, settings=settings, brownouts=brownouts, reset=reset,
     )
     st = build_frame_state(frame_id)
     interval = int(st.get("interval_seconds") or 600)
@@ -4346,6 +4356,8 @@ def api_frame_heartbeat(
     fw_status: str | None = None,
     fw_error: str | None = None,
     settings: str | None = None,
+    brownouts: int | None = None,
+    reset: str | None = None,
 ):
     """Mark the frame as alive; called on every poll (and when it turns).
 
@@ -4374,6 +4386,18 @@ def api_frame_heartbeat(
         # NVS / LittleFS and say so; an older (or downgraded) one doesn't.
         if (platform or "").strip().lower() in FIRMWARE_PLATFORMS:
             kind_updates["fw_settings"] = "nvs" if settings == "nvs" else None
+        # Batteries: a brown-out reset (reported as the reset reason, or as
+        # a higher count than last time, for one that couldn't reach us
+        # then) means they are low; a real power-on (new batteries, USB)
+        # clears that.
+        new_brownout = False
+        if brownouts is not None and brownouts >= 0:
+            new_brownout = state["brownouts"] is not None and brownouts > state["brownouts"]
+            kind_updates["brownouts"] = brownouts
+        if reset == "poweron":
+            kind_updates["battery_low_at"] = None
+        elif (reset == "brownout" or new_brownout) and not state["battery_low_at"]:
+            kind_updates["battery_low_at"] = now()
         if device_model is not None:
             kind_updates["device_model"] = device_model.strip()[:80] or None
         if os_version is not None:

@@ -89,6 +89,7 @@
   .pill.online { color: var(--ok); }
   .pill.offline { color: var(--danger); }
   .pill.sleeping { color: #9db4ff; }
+  .pill.battery { color: #f5c542; }
   input[type=time] {
     background: var(--panel2); color: var(--text);
     border: 1px solid var(--line); border-radius: 6px;
@@ -801,6 +802,7 @@ let frameOnline = false;
 // When a sleeping frame (e-ink) said it will check in again (ISO time), while
 // it is quiet and not late yet; null otherwise.
 let frameCheckinAt = null;
+let frameBatteryLow = false;  // brown-outs: batteries low (cleared by a power-on)
 
 /** "14:05", or "Tue 14:05" when it isn't today. */
 function checkinTime(iso) {
@@ -1162,7 +1164,8 @@ async function loadFrames() {
     const select = $("#frameSelect");
     select.innerHTML = frames.map((f) => {
       const label = (f.display_name || f.short_id || f.id) +
-        (f.online ? "" : f.checkin_at ? " (check-in " + checkinTime(f.checkin_at) + ")" : " (offline)");
+        (f.online ? "" : f.checkin_at ? " (check-in " + checkinTime(f.checkin_at) + ")" : " (offline)") +
+        (f.battery_low && (f.online || f.checkin_at) ? " (batteries low)" : "");
       return '<option value="' + escapeHtml(f.id) + '">' + escapeHtml(label) + "</option>";
     }).join("");
     select.value = currentFrameId;
@@ -1331,6 +1334,13 @@ function updateFrameStatus() {
     : sleeping ? "Frame sleeping" : "Frame online";
   el.className = "pill " + (waiting ? "sleeping" : !frameOnline ? "offline" : sleeping ? "sleeping" : "online");
   el.title = waiting ? "The frame sleeps until then; if it doesn't check in, it shows as offline" : "";
+  // Low batteries, as long as the frame keeps in touch (offline wins).
+  if (currentFrameId && frameBatteryLow && (frameOnline || waiting)) {
+    el.textContent = "Batteries low" + (waiting ? " · check-in " + checkinTime(frameCheckinAt) : "");
+    el.className = "pill battery";
+    el.title = "The frame has reset because its supply dropped too low (brown-out). " +
+      "New batteries (or USB power) clear this.";
+  }
   const btn = $("#sleepBtn");
   btn.hidden = !currentFrameId || !frameHas("sleep");
   btn.textContent = sleeping ? "☀ Wake" : "☾ Sleep";
@@ -1443,6 +1453,7 @@ async function loadFrameState() {
     shownId = data.shown_image_id ?? null;
     frameOnline = !!data.online;
     frameCheckinAt = data.checkin_at || null;
+    frameBatteryLow = !!data.battery_low;
     updateFrameStatus();
     $("#showClock").checked = !!data.show_clock;
     $("#showCaptions").checked = !!data.show_captions;
@@ -1484,8 +1495,9 @@ async function refreshStatus() {
   if (data.kind) applyFrameKind(data.kind);
   const next = data.shown_image_id ?? null;
   const nextOnline = !!data.online;
-  if ((data.checkin_at || null) !== frameCheckinAt) {
+  if ((data.checkin_at || null) !== frameCheckinAt || !!data.battery_low !== frameBatteryLow) {
     frameCheckinAt = data.checkin_at || null;
+    frameBatteryLow = !!data.battery_low;
     updateFrameStatus();
   }
   if ((next !== shownId || nextOnline !== frameOnline) && !draggedCard) {
