@@ -67,6 +67,15 @@ update status are per frame.
   `PXL_…`, `IMG-20190612-WA…`, `2019-06-12 …`, also for photos uploaded
   earlier), and can be set for selected photos with **Set date…**. Cards
   show the date.
+- **E-ink timing** (e-ink frames, server 51) — a slideshow changes photo on
+  the wall clock: with a one-hour interval on the hour, counted from local
+  midnight (the server's time zone; set `TZ` if it runs in UTC), with the new
+  photo on the screen at the boundary: the frame is woken
+  `MEMORYLINK_EINK_LEAD_SECONDS` (25) early for the download and refresh.
+  The server measures how fast each frame's sleep clock runs (the ESP32's
+  sleep clock can be a few per cent off) and corrects the sleep it asks for,
+  so the time stays put. A wake away from those times (the panel's daily
+  refresh, a reset) keeps the photo that is there.
 - **E-ink picture** (e-ink frames) — the server dithers photos to the
   panel's few colours (`eink_dither.py`). Settings → *E-ink picture* shows
   one photo as the frame will show it while you try:

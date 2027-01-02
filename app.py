@@ -75,6 +75,10 @@ DEFAULT_INTERVAL = 30
 # E-ink frames redraw slowly (and often run on a battery): their slideshow
 # interval is at least this long (seconds), at most a day.
 EINK_MIN_INTERVAL = int(os.getenv("MEMORYLINK_EINK_MIN_INTERVAL", "600"))
+# E-ink frames wake on the wall clock (hourly: on the hour, counted from
+# local midnight), this many seconds early, so the new photo is on the
+# screen (download + two refresh passes) at the boundary.
+EINK_LEAD_SECONDS = int(os.getenv("MEMORYLINK_EINK_LEAD_SECONDS", "25"))
 EINK_MAX_INTERVAL = 24 * 3600
 FRAME_W, FRAME_H = 1080, 1920
 MAX_APK_BYTES = 200 * 1024 * 1024
@@ -108,7 +112,7 @@ MAX_TAG_LENGTH = 40
 
 # Bump this together with the VERSION file when the server code changes. If the
 # file is newer than this constant, the running process is out of date.
-SERVER_VERSION = 50
+SERVER_VERSION = 51
 VERSION_PATH = BASE_DIR / "VERSION"
 
 # Must match the Transition enum names in the Android app.
@@ -572,6 +576,12 @@ def init_db() -> None:
             db.execute("ALTER TABLE frame_state ADD COLUMN dither_settings TEXT NOT NULL DEFAULT '{}'")
         if "orientation_lock" not in cols:
             db.execute("ALTER TABLE frame_state ADD COLUMN orientation_lock TEXT NOT NULL DEFAULT 'auto'")
+        if "clock_rate" not in cols:
+            # E-ink wake timing: when it last asked, how long it was told to
+            # sleep, and how fast its sleep clock runs (real / asked).
+            db.execute("ALTER TABLE frame_state ADD COLUMN eink_asked_at TEXT")
+            db.execute("ALTER TABLE frame_state ADD COLUMN eink_sleep INTEGER")
+            db.execute("ALTER TABLE frame_state ADD COLUMN clock_rate REAL")
         if "brownouts" not in cols:
             # Battery frames (ESP32): the brown-out resets the frame counted
             # (last report), and since when its batteries look low (a new
@@ -4116,6 +4126,35 @@ def pick_for_frame(st: dict, showing: int) -> int | None:
     return ids[0]
 
 
+def wall_clock_slot(at: datetime, interval: int, lead: int) -> tuple[float, bool]:
+    """Seconds from `at` until the frame should ask again, and whether `at`
+    is (about) one of its wall-clock times: local midnight plus multiples
+    of the interval (each day starts a new count), minus the lead. Within
+    the drift we allow of one, this wake counts as that one and the answer
+    is the one after."""
+    local = at.astimezone()
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    day = 86400.0
+    x = (local - midnight).total_seconds() + lead  # may pass midnight
+
+    def after(t):
+        if t < day:
+            return min((math.floor(t / interval) + 1) * interval, day)
+        return day + (math.floor((t - day) / interval) + 1) * interval
+
+    def before(t):
+        if t < day:
+            return math.floor(t / interval) * interval
+        return day + math.floor((t - day) / interval) * interval
+
+    tolerance = min(interval / 2, max(120.0, interval * 0.15))
+    on_time = x - before(x) <= tolerance or after(x) - x <= tolerance
+    target = after(x)
+    if target - x <= tolerance:  # just before a boundary: this wake is that one
+        target = after(target)
+    return target - x, on_time
+
+
 @app.get("/api/frame/wake")
 def api_frame_wake(
     frame_id: str = FRAME_ID,
@@ -4155,12 +4194,36 @@ def api_frame_wake(
     )
     st = build_frame_state(frame_id)
     interval = int(st.get("interval_seconds") or 600)
-    sleep = min(interval, max_sleep) if max_sleep and max_sleep > 0 else interval
+    # Timing: wake on the wall clock, corrected for how fast this frame's
+    # sleep clock runs (measured from its previous wakes: it sleeps exactly
+    # what it is told minus the time it was awake, so from one request to
+    # the next is the told sleep, on its clock).
+    at = datetime.now(timezone.utc)
+    with db_conn() as db:
+        state = ensure_frame(db, frame_id)
+    rate = state["clock_rate"] or None
+    last_at, last_sleep = _parse_time(state["eink_asked_at"]), state["eink_sleep"]
+    if last_at and last_sleep and last_sleep >= 120:
+        r = (at - last_at).total_seconds() / last_sleep
+        if 0.85 < r < 1.15:  # not a missed or extra wake
+            rate = r if rate is None else rate * 0.7 + r * 0.3
+    until, on_time = wall_clock_slot(at, interval, EINK_LEAD_SECONDS)
+    if max_sleep and 0 < max_sleep < until / (rate or 1.0):
+        until = max_sleep * (rate or 1.0)  # its daily refresh comes first
+    sleep = max(30, round(until / (rate or 1.0)))
+    with db_conn() as db:
+        db.execute("UPDATE frame_state SET eink_asked_at = ?, eink_sleep = ?, clock_rate = ? WHERE id = ?",
+                   (at.isoformat(), sleep, rate, state["id"]))
     head = {"mode": st.get("mode"), "interval_seconds": interval, "sleep_seconds": sleep,
             "firmware": st.get("firmware"), "picture": None}
     picture = None
     if not st.get("firmware"):
         pick = pick_for_frame(st, showing)
+        # Off its wall-clock time (the panel's daily refresh, a reset): a
+        # slideshow keeps the photo it shows until the next one.
+        if (not on_time and st.get("mode") != "single" and showing >= 0
+                and showing in [img["id"] for img in st.get("images") or []]):
+            pick = None
         if pick is None and refresh and showing >= 0:
             pick = showing
         if pick is not None and (pick != showing or refresh):
@@ -4178,8 +4241,8 @@ def api_frame_wake(
                                (pick, now(), state["id"]))
         if head["picture"] is None:
             head["showing"] = showing  # nothing new: keep what is on the screen
-    # When it will check in again (as the heartbeat's sleep_seconds).
-    api_frame_heartbeat(frame_id=frame_id, sleep_seconds=sleep)
+    # When it will check in again (real seconds, its clock corrected).
+    api_frame_heartbeat(frame_id=frame_id, sleep_seconds=round(until))
     line = (json.dumps(head, separators=(",", ":")) + "\n").encode()
 
     def body():
